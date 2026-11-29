@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.7.2] - 2026-11-29
+
 ### Fixed
 
 - Split: the reader of part results skips a result whose part number is above the limit of 16 777 216 parts, also when the job announced a larger part count. Before, such a record could make the worker try to allocate a very large buffer.
