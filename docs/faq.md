@@ -213,7 +213,7 @@ No. Kafka EOS transactions aren't wired in; workloads that require exactly-once 
 
 ### What happens when a sink is unreachable?
 
-Each failed attempt calls `on_delivery_error` on your handler; `RETRY` delivers again up to the sink's `max_retries` (default 2). When the budget is spent, the sink's `on_failure` decides: `dlq` writes the original message to the DLQ topic, `skip` drops the payloads. See [Failure policy](sinks.md#failure-policy) and [Dead letter queue](sinks.md#dead-letter-queue).
+Each failed attempt calls `on_delivery_error` on your handler; `RETRY` delivers again up to the sink's `max_retries` (default 2). When the budget is spent, the sink's `on_failure` decides: `dlq` writes the original message to the DLQ topic, `skip` drops the payloads. A sink that must wait for its downstream system instead can declare [`max_retries: unlimited`](sinks.md#retrying-for-ever-max_retries-unlimited): the hook then retries for as long as it returns `RETRY`. See [Failure policy](sinks.md#failure-policy) and [Dead letter queue](sinks.md#dead-letter-queue).
 
 ### How do I add multiple sinks of the same type?
 
@@ -395,6 +395,8 @@ librdkafka (the underlying client) handles reconnects transparently — the cons
 ### What if a sink is unreachable for a long time?
 
 Retries up to the sink's `max_retries` come first; then the sink's `on_failure` decides (`dlq` writes the message to the DLQ, `skip` drops the payloads). After `failure_threshold` consecutive terminal failures (default `5`), the sink's [circuit breaker](sinks.md#circuit-breaker) trips and the declared `on_failure` decides **at once** for later batches, without the hook and without attempting the sink — so you stop paying the retry-timeout cost on every batch while the downstream is down. After `cooldown_seconds` (default `30s`) the breaker promotes to half-open and sends a single probe; success closes it, failure reopens with a fresh cooldown. Watch `drakkar_sink_circuit_open` and `drakkar_sink_circuit_trips_total` to alert on the condition. See also [Dead letter queue](sinks.md#dead-letter-queue).
+
+A sink with [`max_retries: unlimited`](sinks.md#retrying-for-ever-max_retries-unlimited) behaves in another way: its hook can return `RETRY` for as long as the downstream system is down, and its circuit breaker is not used. While it is down, one delivery retries, the other deliveries of the sink wait in line, and the worker takes no new work. The messages that wait keep their offsets. Read the costs on that page first: one such sink that is down stops the whole worker.
 
 ### How do I replay messages from the DLQ?
 

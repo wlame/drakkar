@@ -147,6 +147,12 @@ class PendingBudget:
     oldest waiter that is still waiting; a woken loop checks the room again
     before it takes a window, and queues again at the front if the room is
     gone.
+
+    A hold (``hold``, ``unhold``) closes the budget whatever room it has: no
+    loop takes a window while a hold is open. The sink manager holds the
+    budget while a sink with unlimited retries is down, so the worker takes
+    no new work that it could not deliver. What is charged already is not
+    touched, and the HTTP source, which never waits for room, is not stopped.
     """
 
     def __init__(self, *, max_tasks: int, max_bytes: int) -> None:
@@ -163,6 +169,8 @@ class PendingBudget:
         # other waiters while there is room.
         self.last_reached_limit = TASKS_LIMIT
         self._waiters: deque[asyncio.Future[bool]] = deque()
+        # Open holds; while there is one, ``full_limit`` names a limit.
+        self._holds = 0
         self._publish()
 
     @property
@@ -199,9 +207,10 @@ class PendingBudget:
         """The limit that is reached, reservations included, or ``None`` when there is room.
 
         The task limit is named first when both are reached: one label per
-        wait keeps the wait counter a plain sum of seconds.
+        wait keeps the wait counter a plain sum of seconds. An open hold is
+        named as the task limit too: the wait counter has no third label.
         """
-        if self._tasks + self._reserved_tasks >= self.max_tasks:
+        if self._holds or self._tasks + self._reserved_tasks >= self.max_tasks:
             self.last_reached_limit = TASKS_LIMIT
             return TASKS_LIMIT
         if self._bytes + self._reserved_bytes >= self.max_bytes:
@@ -222,6 +231,23 @@ class PendingBudget:
         """The window with no estimate has fanned out; the next one may go."""
         self._unmeasured_window_open = False
         if self._waiters:
+            self.wake_next()
+
+    @property
+    def is_held(self) -> bool:
+        """Whether a hold is open: no loop takes a window, whatever room there is."""
+        return self._holds > 0
+
+    def hold(self) -> None:
+        """Open one hold: from now on no loop takes a window. Every ``hold`` needs one ``unhold``."""
+        self._holds += 1
+
+    def unhold(self) -> None:
+        """Close one hold; when it was the last one, wake a waiter if there is room."""
+        if self._holds == 0:
+            raise RuntimeError('PendingBudget.unhold() without an open hold')
+        self._holds -= 1
+        if self._holds == 0 and self._waiters:
             self.wake_next()
 
     def charge(self, tasks: int, held_bytes: int) -> None:

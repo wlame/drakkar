@@ -1839,7 +1839,49 @@
           }
         }
       },
-      "message": "sinks.kafka.results.max_retries must be a whole number from 0 to 10"
+      "message": "sinks.kafka.results.max_retries must be a whole number from 0 to 10, or unlimited"
+    },
+    {
+      "name": "sink_max_retries_below_zero",
+      "yaml": {
+        "sinks": {
+          "kafka": {
+            "results": {
+              "topic": "out",
+              "max_retries": -1
+            }
+          }
+        }
+      },
+      "message": "sinks.kafka.results.max_retries must be a whole number from 0 to 10, or unlimited"
+    },
+    {
+      "name": "sink_max_retries_unknown_text",
+      "yaml": {
+        "sinks": {
+          "kafka": {
+            "results": {
+              "topic": "out",
+              "max_retries": "forever"
+            }
+          }
+        }
+      },
+      "message": "sinks.kafka.results.max_retries must be a whole number from 0 to 10, or unlimited"
+    },
+    {
+      "name": "sink_max_retries_unlimited_in_another_letter_case",
+      "yaml": {
+        "sinks": {
+          "kafka": {
+            "results": {
+              "topic": "out",
+              "max_retries": "Unlimited"
+            }
+          }
+        }
+      },
+      "message": "sinks.kafka.results.max_retries must be a whole number from 0 to 10, or unlimited"
     },
     {
       "name": "sink_max_retries_fraction",
@@ -2204,7 +2246,18 @@
           }
         }
       },
-      "message": "sinks.defaults.max_retries must be a whole number from 0 to 10"
+      "message": "sinks.defaults.max_retries must be a whole number from 0 to 10, or unlimited"
+    },
+    {
+      "name": "sink_defaults_max_retries_unknown_text",
+      "yaml": {
+        "sinks": {
+          "defaults": {
+            "max_retries": "forever"
+          }
+        }
+      },
+      "message": "sinks.defaults.max_retries must be a whole number from 0 to 10, or unlimited"
     },
     {
       "name": "sink_defaults_delivery_timeout_zero",
@@ -3431,6 +3484,33 @@
       },
       "path": "sinks.kafka.results.max_retries",
       "value": 3
+    },
+    {
+      "name": "sink_max_retries_unlimited",
+      "yaml": {
+        "sinks": {
+          "kafka": {
+            "results": {
+              "topic": "out",
+              "max_retries": "unlimited"
+            }
+          }
+        }
+      },
+      "path": "sinks.kafka.results.max_retries",
+      "value": "unlimited"
+    },
+    {
+      "name": "sink_defaults_max_retries_unlimited",
+      "yaml": {
+        "sinks": {
+          "defaults": {
+            "max_retries": "unlimited"
+          }
+        }
+      },
+      "path": "sinks.defaults.max_retries",
+      "value": "unlimited"
     },
     {
       "name": "sink_depends_on_loads",
@@ -4955,6 +5035,83 @@
         "delivery_timeout": 30.0,
         "breaker_failures": 5,
         "breaker_cooldown": 0.0,
+        "depends_on": [],
+        "depends_on_wait": 0.0
+      }
+    },
+    {
+      "name": "unlimited_retries_given_on_the_sink",
+      "yaml": {
+        "sinks": {
+          "defaults": {
+            "max_retries": 5
+          },
+          "kafka": {
+            "results": {
+              "topic": "out",
+              "max_retries": "unlimited"
+            }
+          }
+        }
+      },
+      "sink": "kafka/results",
+      "policy": {
+        "on_failure": "dlq",
+        "max_retries": "unlimited",
+        "delivery_timeout": 30.0,
+        "breaker_failures": 5,
+        "breaker_cooldown": 30.0,
+        "depends_on": [],
+        "depends_on_wait": 0.0
+      }
+    },
+    {
+      "name": "unlimited_retries_read_from_sinks_defaults",
+      "yaml": {
+        "sinks": {
+          "defaults": {
+            "max_retries": "unlimited"
+          },
+          "kafka": {
+            "results": {
+              "topic": "out"
+            }
+          }
+        }
+      },
+      "sink": "kafka/results",
+      "policy": {
+        "on_failure": "dlq",
+        "max_retries": "unlimited",
+        "delivery_timeout": 30.0,
+        "breaker_failures": 5,
+        "breaker_cooldown": 30.0,
+        "depends_on": [],
+        "depends_on_wait": 0.0
+      }
+    },
+    {
+      "name": "a_number_given_wins_over_unlimited_in_sinks_defaults",
+      "yaml": {
+        "sinks": {
+          "defaults": {
+            "max_retries": "unlimited"
+          },
+          "kafka": {
+            "results": {
+              "topic": "out",
+              "max_retries": 3
+            }
+          }
+        }
+      },
+      "sink": "kafka/results",
+      "policy": {
+        "on_failure": "dlq",
+        "max_retries": 3,
+        "delivery_timeout": 30.0,
+        "breaker_failures": 5,
+        "breaker_cooldown": 30.0,
         "depends_on": [],
         "depends_on_wait": 0.0
       }

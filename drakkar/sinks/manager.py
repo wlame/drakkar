@@ -29,8 +29,10 @@ from drakkar.metrics import (
     sink_deliveries_not_started,
     sink_deliveries_skipped,
     sink_delivery_retries,
+    sink_outage,
 )
 from drakkar.models import (
+    UNLIMITED_RETRIES_LEFT,
     CollectResult,
     DeliveryAction,
     DeliveryError,
@@ -81,6 +83,48 @@ DeliveryErrorCallback = Callable[[DeliveryError], Awaitable[DeliveryAction]]
 # Kept as a module-level constant so tests, the debug UI, and the delivery
 # code all agree on the exact wording.
 CIRCUIT_OPEN_ERROR = 'circuit open'
+
+# The least time between a failed attempt and the next one for a sink with
+# ``max_retries: unlimited``. The time the hook itself took counts, so a hook
+# that waits longer adds nothing. Without it a hook that answers RETRY at once
+# for a server that refuses connections would start an attempt, with its
+# recorder row, as fast as the loop turns.
+UNLIMITED_RETRY_MIN_WAIT_SECONDS = 1.0
+
+# Why a sink with unlimited retries is no longer marked down (``sink_outage_ended``).
+OUTAGE_ENDED_DELIVERED = 'delivered'
+OUTAGE_ENDED_NO_DELIVERY_WAITING = 'no_delivery_waiting'
+
+
+class IntakeHold(Protocol):
+    """What stops the worker from taking new work while a sink is down: the pending budget."""
+
+    def hold(self) -> None: ...
+
+    def unhold(self) -> None: ...
+
+
+@dataclass
+class _RetryLane:
+    """The line of deliveries of one sink with unlimited retries.
+
+    While the sink is ``down``, one delivery holds ``lock`` and retries (it
+    probes the sink); every other delivery of the sink waits for the lock
+    and makes no attempt, so an outage costs one attempt at a time for each
+    sink, not one for each delivery. ``waiting`` counts the deliveries that
+    wait for the lock. ``down_since`` is the monotonic time the sink was
+    marked down.
+
+    The invariant every path keeps: while ``down`` is set, a delivery holds
+    ``lock`` or waits for it. A sink marked down with nobody to retry would
+    hold the worker's intake for ever.
+    """
+
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    down: bool = False
+    waiting: int = 0
+    down_since: float = 0.0
+
 
 # Mapping from CollectResult field name to sink_type string. Each entry
 # is a sink whose payload model lives in ``drakkar.models``.
@@ -349,6 +393,10 @@ class SinkManager:
         # The sinks of the aggregate stage of split; None while split has not
         # set the stages, and then no result is a stage error.
         self._aggregate_sinks: frozenset[SinkKey] | None = None
+        # One retry lane for each sink with unlimited retries, and what the
+        # manager holds while such a sink is down (None: nothing to hold).
+        self._lanes: dict[SinkKey, _RetryLane] = {}
+        self._intake: IntakeHold | None = None
 
     def attach_runtime(
         self,
@@ -387,6 +435,20 @@ class SinkManager:
         self._dlq_on_send_failure = dlq_on_send_failure
         self._dlq_unconfigured = dlq_unconfigured
 
+    def attach_intake(self, intake: IntakeHold | None) -> None:
+        """Set what the manager holds while a sink with unlimited retries is down: the worker's pending budget.
+
+        While the hold is open no partition loop takes new work, so an outage
+        does not build up work that cannot commit. Without an intake (a
+        manager built in a test) only the deliveries wait.
+        """
+        self._intake = intake
+
+    @property
+    def sinks_down(self) -> list[str]:
+        """The ``<type>/<name>`` of every sink with unlimited retries that is marked down now, sorted."""
+        return sorted(sink_ref(key) for key, lane in self._lanes.items() if lane.down)
+
     @property
     def sinks(self) -> dict[tuple[str, str], BaseSink[Any]]:
         """All registered sinks keyed by (sink_type, name)."""
@@ -410,6 +472,10 @@ class SinkManager:
         self._by_type[sink.sink_type].append(sink)
         self._stats[key] = SinkStats()
         self._policies[key] = policy
+        if policy.retries_are_unlimited:
+            self._lanes[key] = _RetryLane()
+            # The series exists from the start, so an alert on it never reads "no data".
+            sink_outage.labels(sink_type=sink.sink_type, sink_name=sink.name).set(0)
         dependencies: list[SinkKey] = []
         for ref in policy.depends_on:
             # The config load already checked that every reference names a configured sink.
@@ -1009,6 +1075,22 @@ class SinkManager:
             before the handler is bothered, so it neither calls the hook nor
             counts as an attempt, and the breaker sees one failure for it.
 
+        Unlimited retries (``max_retries: unlimited``):
+            There is no budget: ``RETRY`` always runs another attempt, at
+            least ``UNLIMITED_RETRY_MIN_WAIT_SECONDS`` after the failure.
+            The first ``RETRY`` marks the sink down. From then on one
+            delivery holds the sink's retry lane and retries; every other
+            delivery of the sink waits in line and makes no attempt, and the
+            worker takes no new work (``attach_intake``). A delivery that
+            succeeds marks the sink up again, and the line moves on.
+
+            The circuit breaker of the sink is not used: an open circuit
+            would send a later message to the DLQ without an attempt. The
+            loop still ends when the hook returns another action, when the
+            caller is cancelled (a stop, a revoke, a request timeout), and
+            when every source message of the result has ended on the DLQ
+            meanwhile: ``RETRY`` then is the declared ``on_failure``.
+
         Circuit breaker:
             When the breaker is open the declared ``on_failure`` decides
             without the hook — an open breaker is an infrastructure signal,
@@ -1021,6 +1103,8 @@ class SinkManager:
         stats = self._stats[key]
         policy = self._policies[key]
         declared = DeliveryAction(policy.on_failure)
+        # A sink has a lane exactly when its retries are unlimited.
+        lane = self._lanes.get(key)
         sink_type, sink_name = key
 
         # Circuit breaker gate. The breaker check itself is cheap (a
@@ -1028,7 +1112,7 @@ class SinkManager:
         # is fine. We surface the skip as an error_count tick + sentinel
         # last_error so the debug UI and stats endpoints can explain why the
         # sink received nothing.
-        if sink.should_skip_delivery():
+        if lane is None and sink.should_skip_delivery():
             stats.error_count += 1
             stats.last_error = CIRCUIT_OPEN_ERROR
             stats.last_error_ts = time.time()
@@ -1060,15 +1144,30 @@ class SinkManager:
         # release for SKIP, which does neither). Without the try/finally
         # below, a SKIP or a raise on the DLQ path would leak the probe flag
         # and permanently wedge the circuit in ``half_open + inflight=True``.
-        probe_claimed = sink.circuit_state == 'half_open' and sink.probe_inflight
+        probe_claimed = lane is None and sink.circuit_state == 'half_open' and sink.probe_inflight
+        # Whether this delivery holds the retry lane of its sink: it is then
+        # the one delivery that retries while the sink is down.
+        in_lane = False
         try:
             attempt = 0
             while True:
+                if lane is not None and lane.down and not in_lane:
+                    # The sink is down and another delivery probes it: wait
+                    # in line and make no attempt meanwhile.
+                    in_lane = await self._enter_lane(key, lane)
+                    if attempt == 0 and message_context is not None and message_context.is_on_dlq:
+                        # The wait can last as long as the outage. A message
+                        # that reached the DLQ meanwhile is done: this
+                        # delivery does not start, as it would not have
+                        # started had the record been there before the wait.
+                        self._note_not_started(key, SinkNotStartedReason.MESSAGE_DLQ, partition_id, message_context)
+                        return DeliveryOutcome.NOT_STARTED
                 start = time.monotonic()
                 try:
                     await self._attempt_delivery(sink, key, payloads)
                 except Exception as e:
                     attempt += 1
+                    failed_at = time.monotonic()
                     stats.error_count += 1
                     # Sink exceptions can carry secrets (DSNs with passwords),
                     # so every string that lands in last_error / recorder /
@@ -1076,44 +1175,34 @@ class SinkManager:
                     safe_error = redact_url(str(e))
                     stats.last_error = safe_error
                     stats.last_error_ts = time.time()
-                    retries_left = policy.max_retries + 1 - attempt
                     error = DeliveryError(
                         sink_name=sink_name,
                         sink_type=sink_type,
                         error=safe_error,
                         payloads=payloads,
                         attempt=attempt,
-                        retries_left=retries_left,
+                        retries_left=(
+                            UNLIMITED_RETRIES_LEFT if lane is not None else cast(int, policy.max_retries) + 1 - attempt
+                        ),
                         declared_policy=declared,
                     )
                     action = await self._ask_hook(on_delivery_error, error, key)
-                    if action == DeliveryAction.RETRY and retries_left > 0:
-                        # The retry re-delivers the WHOLE original group, not
-                        # the unapplied tail. Partial application before the
-                        # raise is normal — the HTTP sink POSTs sequentially,
-                        # the Kafka sink has acks for some messages, Postgres
-                        # and Mongo commit earlier adjacent runs in autocommit
-                        # — so payloads that already landed land again. That
-                        # is deliberate: the framework is at-least-once end to
-                        # end (a revoke or a crash replays the whole window),
-                        # so a RETRY that tried to be exactly-once would
-                        # promise something the layer above cannot keep. See
-                        # docs/sinks.md. The log says it explicitly so an
-                        # operator choosing RETRY for a non-idempotent sink can
-                        # see the cost.
-                        self._record_sink_error(key, safe_error, attempt=attempt, action=DeliveryAction.RETRY.value)
-                        stats.retry_count += 1
-                        sink_delivery_retries.labels(sink_type=sink_type, sink_name=sink_name).inc()
-                        logger.warning(
-                            'sink_delivery_retry',
-                            category='sink',
-                            sink_type=sink_type,
-                            sink_name=sink_name,
-                            attempt=attempt,
-                            retries_left=retries_left,
-                            payload_count=len(payloads),
-                            note='whole group re-delivered; payloads already applied are applied again',
-                        )
+                    if action == DeliveryAction.RETRY and lane is not None and _has_ended(message_context):
+                        # Other sinks or other results ended every message of
+                        # this result while the group was retrying. Nothing
+                        # can come of one more attempt, and without a budget
+                        # nothing else would end the loop.
+                        action = declared
+                    elif action == DeliveryAction.RETRY and error.can_retry:
+                        await self._note_retry(key, error, unlimited=lane is not None)
+                        if lane is not None:
+                            if not in_lane:
+                                in_lane = await self._enter_lane(key, lane)
+                            if in_lane:
+                                self._mark_down(key, lane, safe_error)
+                                await _wait_since(failed_at, UNLIMITED_RETRY_MIN_WAIT_SECONDS)
+                            # Not in the lane: the sink recovered while this
+                            # delivery waited in line, so it tries again at once.
                         continue
                     if action == DeliveryAction.RETRY:
                         await self._rate_limited_log.emit(
@@ -1127,12 +1216,13 @@ class SinkManager:
                             on_failure=policy.on_failure,
                         )
                         action = declared
-                    if action != DeliveryAction.SKIP:
+                    if action != DeliveryAction.SKIP and lane is None:
                         # A terminal failure — tell the breaker so consecutive
                         # failures accumulate toward the trip threshold. SKIP
                         # is operator intent, not an infrastructure failure,
                         # so it does not count; the finally below releases
-                        # the probe slot instead.
+                        # the probe slot instead. A sink with unlimited
+                        # retries has no breaker to tell.
                         sink.record_failure()
                     return await self._end_failed_delivery(
                         key,
@@ -1144,6 +1234,8 @@ class SinkManager:
                         message_context=message_context,
                     )
                 duration = time.monotonic() - start
+                if lane is not None and lane.down:
+                    self._mark_up(key, lane, OUTAGE_ENDED_DELIVERED)
                 stats.delivered_count += 1
                 stats.delivered_payloads += len(payloads)
                 stats.last_delivery_ts = time.time()
@@ -1165,12 +1257,147 @@ class SinkManager:
                     message_context.count_delivery(key, DeliveryOutcome.DELIVERED)
                 return DeliveryOutcome.DELIVERED
         finally:
+            if lane is not None and in_lane:
+                self._leave_lane(key, lane)
             # Probe-slot leak guard. ``record_success`` / ``record_failure``
             # clear ``probe_inflight`` on terminal outcomes, so this is a
             # no-op for the normal paths. It only fires when we exit via SKIP
             # or a raise that skipped both recorder helpers.
             if probe_claimed and sink.probe_inflight:
                 sink.release_probe_inflight()
+
+    async def _enter_lane(self, key: SinkKey, lane: _RetryLane) -> bool:
+        """Wait in the line of the sink ``key`` until this delivery may go on.
+
+        True when the delivery now holds the lane: it is the one that
+        retries. False when the sink was down when the wait began and is up
+        now: it recovered, the lane is free again and the delivery makes its
+        attempt at once.
+
+        The answer comes from the state of the sink at the moment the lane is
+        taken, never from a count of recoveries: a sink can recover and go
+        down again while a delivery waits, and such a delivery must stay in
+        the lane.
+        """
+        was_down = lane.down
+        lane.waiting += 1
+        try:
+            await lane.lock.acquire()
+        except BaseException:
+            # A cancelled wait. When it was the last delivery in line and the
+            # delivery that held the lane has left, nobody probes the sink any
+            # more: the mark must go, or the worker would hold its intake for ever.
+            lane.waiting -= 1
+            self._settle_lane(key, lane)
+            raise
+        lane.waiting -= 1
+        if was_down and not lane.down:
+            lane.lock.release()
+            return False
+        return True
+
+    def _leave_lane(self, key: SinkKey, lane: _RetryLane) -> None:
+        """Give the lane to the next delivery in line; with nobody in line, the sink is no longer marked down."""
+        lane.lock.release()
+        self._settle_lane(key, lane)
+
+    def _settle_lane(self, key: SinkKey, lane: _RetryLane) -> None:
+        """Mark the sink up when it is marked down and no delivery holds or waits for its lane.
+
+        Nobody would probe the sink then. The next delivery makes a plain
+        attempt and marks the sink down again if that fails.
+        """
+        if lane.down and lane.waiting == 0 and not lane.lock.locked():
+            self._mark_up(key, lane, OUTAGE_ENDED_NO_DELIVERY_WAITING)
+
+    def _mark_down(self, key: SinkKey, lane: _RetryLane, error_text: str) -> None:
+        """Mark the sink ``key`` down, once for each outage: hold the worker's intake, set the gauge and log it.
+
+        The two outage lines are limited to one per sink per minute each: a
+        sink that fails for some payloads only is marked down and up again
+        about once a second.
+        """
+        if lane.down:
+            return
+        lane.down = True
+        lane.down_since = time.monotonic()
+        if self._intake is not None:
+            self._intake.hold()
+        sink_outage.labels(sink_type=key[0], sink_name=key[1]).set(1)
+        suppressed = self._rate_limited_log.admit(f'sink_outage_started:{sink_ref(key)}')
+        if suppressed is not None:
+            logger.warning(
+                'sink_outage_started',
+                category='sink',
+                sink=sink_ref(key),
+                error=error_text,
+                note='one delivery retries; the other deliveries of the sink wait in line and no new work is taken',
+                suppressed=suppressed,
+            )
+
+    def _mark_up(self, key: SinkKey, lane: _RetryLane, reason: str) -> None:
+        """Mark the sink ``key`` up again: let go of the worker's intake, clear the gauge and log the outage's length."""
+        lane.down = False
+        if self._intake is not None:
+            self._intake.unhold()
+        sink_outage.labels(sink_type=key[0], sink_name=key[1]).set(0)
+        suppressed = self._rate_limited_log.admit(f'sink_outage_ended:{sink_ref(key)}')
+        if suppressed is not None:
+            logger.info(
+                'sink_outage_ended',
+                category='sink',
+                sink=sink_ref(key),
+                reason=reason,
+                seconds=round(time.monotonic() - lane.down_since, 3),
+                suppressed=suppressed,
+            )
+
+    async def _note_retry(self, key: SinkKey, error: DeliveryError, *, unlimited: bool) -> None:
+        """Record, count and log one ``RETRY`` that runs another attempt.
+
+        The retry re-delivers the WHOLE original group, not the unapplied
+        tail. Partial application before the raise is normal — the HTTP sink
+        POSTs sequentially, the Kafka sink has acks for some messages,
+        Postgres and Mongo commit earlier adjacent runs in autocommit — so
+        payloads that already landed land again. That is deliberate: the
+        framework is at-least-once end to end (a revoke or a crash replays
+        the whole window), so a RETRY that tried to be exactly-once would
+        promise something the layer above cannot keep. See docs/sinks.md.
+        The log says it explicitly so an operator choosing RETRY for a
+        non-idempotent sink can see the cost.
+
+        A sink with unlimited retries (``unlimited``) can retry for hours,
+        so its line goes out at most once per sink per minute, with the
+        held-back count and without ``retries_left``.
+        """
+        sink_type, sink_name = key
+        self._record_sink_error(key, error.error, attempt=error.attempt, action=DeliveryAction.RETRY.value)
+        self._stats[key].retry_count += 1
+        sink_delivery_retries.labels(sink_type=sink_type, sink_name=sink_name).inc()
+        note = 'whole group re-delivered; payloads already applied are applied again'
+        if unlimited:
+            await self._rate_limited_log.emit(
+                f'sink_delivery_retry:{sink_ref(key)}',
+                logger.awarning,
+                'sink_delivery_retry',
+                category='sink',
+                sink_type=sink_type,
+                sink_name=sink_name,
+                attempt=error.attempt,
+                payload_count=len(error.payloads),
+                note=note,
+            )
+            return
+        logger.warning(
+            'sink_delivery_retry',
+            category='sink',
+            sink_type=sink_type,
+            sink_name=sink_name,
+            attempt=error.attempt,
+            retries_left=error.retries_left,
+            payload_count=len(error.payloads),
+            note=note,
+        )
 
     async def _ask_hook(
         self, on_delivery_error: DeliveryErrorCallback, error: DeliveryError, key: SinkKey
@@ -1596,6 +1823,28 @@ def _recorded_action(outcome: DeliveryOutcome, message_context: MessageContext |
     if message_context is not None and message_context.is_window:
         return 'skip'
     return 'failed'
+
+
+def _has_ended(message_context: MessageContext | None) -> bool:
+    """True once every source message of the result is on the DLQ, or was lost on its way there.
+
+    Every, not any: a result of two messages still has a message to deliver
+    for while one of them is healthy, and ending it would write a DLQ record
+    for that healthy message. A window result has no message and never ends
+    this way.
+    """
+    if message_context is None or not message_context.states:
+        return False
+    return all(state.dlq_written or state.dlq_lost for state in message_context.states)
+
+
+async def _wait_since(started_at: float, seconds: float) -> None:
+    """Sleep until ``seconds`` have passed since the monotonic time ``started_at``.
+
+    When they have passed already it still gives the event loop one turn, so
+    a retry loop can never run without one.
+    """
+    await asyncio.sleep(max(0.0, seconds - (time.monotonic() - started_at)))
 
 
 def _is_captured(message_context: MessageContext | None) -> bool:

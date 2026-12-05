@@ -459,7 +459,8 @@ stopped as a whole (see below).
 A request's result is delivered in one pass, with the same rules as a Kafka
 message (see [Failure policy](sinks.md#failure-policy)):
 
-- Each sink's declared `on_failure`, `max_retries` and
+- Each sink's declared `on_failure`, `max_retries` (a sink with `unlimited` retries until the request
+  ends at `request_timeout`) and
   [`depends_on`](sinks.md#sink-dependencies-depends_on) apply. A sink that
   depends on another starts only after that sink delivered or skipped. A
   [`depends_on_wait`](sinks.md#waiting-after-the-dependencies-depends_on_wait)

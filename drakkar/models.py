@@ -6,6 +6,7 @@ and the CollectResult that routes data to configured sinks.
 
 import hashlib
 import os
+import sys
 import time
 from enum import StrEnum
 from typing import Any, Literal, TypeVar
@@ -1353,6 +1354,8 @@ class DeliveryAction(StrEnum):
         message: no later delivery of it starts.
     RETRY: Deliver the group again; spends one of the sink's
         ``max_retries``. With none left, the declared ``on_failure`` applies.
+        A sink with ``max_retries: unlimited`` has no budget: every RETRY
+        runs another attempt.
     SKIP: Drop this sink's payloads and continue processing.
     """
 
@@ -1368,6 +1371,12 @@ class SinkNotStartedReason(StrEnum):
     MESSAGE_DLQ = 'message_dlq'
     # A dependency in ``depends_on`` failed and wrote no DLQ record (a window result).
     DEPENDENCY_FAILED = 'dependency_failed'
+
+
+# ``DeliveryError.retries_left`` of a sink with ``max_retries: unlimited``: a
+# number no retry loop can spend. A number and not ``None``, so a hook written
+# for a budget (``if error.retries_left > 0``) still retries.
+UNLIMITED_RETRIES_LEFT = sys.maxsize
 
 
 class DeliveryError(BaseModel):
@@ -1390,9 +1399,18 @@ class DeliveryError(BaseModel):
     )
     retries_left: int = Field(
         default=0,
-        description="Retries left of the sink's max_retries; RETRY with none left applies declared_policy.",
+        description=(
+            "Retries left of the sink's max_retries; RETRY with none left applies declared_policy. "
+            'For a sink with max_retries: unlimited it is always UNLIMITED_RETRIES_LEFT (sys.maxsize), '
+            'so a hook that checks retries_left > 0 keeps working.'
+        ),
     )
     declared_policy: DeliveryAction = Field(
         default=DeliveryAction.DLQ,
         description="The sink's declared on_failure (DLQ or SKIP); the default on_delivery_error returns it.",
     )
+
+    @property
+    def can_retry(self) -> bool:
+        """True when RETRY runs another attempt: a retry is left, or the sink's retries are unlimited."""
+        return self.retries_left > 0

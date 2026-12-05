@@ -333,7 +333,7 @@ sinks:
     main_db:
       connection: main       # a name under connections.postgres
       on_failure: dlq        # dlq (default) | skip
-      max_retries: 2         # 0 to 10: retries after the first attempt, spent only by a hook that returns RETRY
+      max_retries: 2         # 0 to 10, or unlimited: retries after the first attempt, spent only by a hook that returns RETRY
       depends_on: []         # sinks to deliver first, as '<type>/<name>'
       depends_on_wait: 0     # time to wait after those sinks before this one starts, for example 500ms
 ```
@@ -341,7 +341,7 @@ sinks:
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `on_failure` | `dlq` | What happens when the retry budget is spent. `dlq`: the message goes to the [DLQ](#dead-letter-queue) and is done. `skip`: the payloads of this sink are dropped and the message goes on. |
-| `max_retries` | `2` | Retries after the first attempt, spent only by a hook that returns `RETRY` (0 to 10). The default hook makes one attempt and then applies `on_failure`. The budget belongs to one sink for one result. |
+| `max_retries` | `2` | Retries after the first attempt, spent only by a hook that returns `RETRY` (0 to 10). The default hook makes one attempt and then applies `on_failure`. The budget belongs to one sink for one result. The text `unlimited` removes the budget: see [Retrying for ever](#retrying-for-ever-max_retries-unlimited). |
 | `depends_on` | `[]` | Sinks that must deliver first, written `<type>/<name>`. See [Sink dependencies](#sink-dependencies-depends_on). |
 | `depends_on_wait` | `0` | Time to wait after the sinks of `depends_on` delivered, before this sink starts (`0` to `1h`, and shorter than `executor.drain_timeout`). See [Waiting after the dependencies](#waiting-after-the-dependencies-depends_on_wait). |
 
@@ -357,7 +357,7 @@ The config load refuses a bad policy with one of these messages
 
 ```text
 <path>.on_failure must be dlq or skip, got '<v>'
-<path>.max_retries must be a whole number from 0 to 10
+<path>.max_retries must be a whole number from 0 to 10, or unlimited
 <path>.depends_on: '<ref>' is not a configured sink; write '<type>/<name>'
 <path>.depends_on: a sink cannot depend on itself
 sinks: depends_on forms a cycle: <a> -> <b> -> <a>
@@ -543,8 +543,10 @@ class DeliveryError(BaseModel):
     error: str  # human-readable error message, URL credentials redacted
     payloads: list[BaseModel]  # the payloads that failed
     attempt: int  # the failed attempt, from 1
-    retries_left: int  # retries left of the sink's max_retries
+    retries_left: int  # retries left of the sink's max_retries; sys.maxsize when it is unlimited
     declared_policy: DeliveryAction  # the sink's on_failure: DLQ or SKIP
+
+    can_retry: bool  # a property: True when RETRY runs another attempt
 ```
 
 Your hook returns a `DeliveryAction`:
@@ -552,14 +554,15 @@ Your hook returns a `DeliveryAction`:
 | Action | Behavior |
 |--------|----------|
 | `DeliveryAction.DLQ` | Send the message to the dead letter queue: [the message is done](#on_failure-dlq-the-message-is-done) |
-| `DeliveryAction.RETRY` | Re-deliver **the whole group** while `retries_left > 0` — at-least-once, see below |
+| `DeliveryAction.RETRY` | Re-deliver **the whole group** while `error.can_retry` (a retry is left, or the retries are unlimited) — at-least-once, see below |
 | `DeliveryAction.SKIP` | Drop this sink's payloads and continue |
 
 - The default `on_delivery_error` returns `error.declared_policy`, so a handler
   that does not override the hook gets the configured `on_failure`.
 - `RETRY` with `retries_left == 0` is treated as the declared `on_failure` and
   logged `sink_retry_budget_spent` (a warning, at most one line per sink per
-  minute). A hook that answers `RETRY` for ever still ends.
+  minute). A hook that answers `RETRY` for ever still ends, unless the sink
+  declares [`max_retries: unlimited`](#retrying-for-ever-max_retries-unlimited).
 - A hook that raises is logged `delivery_error_hook_failed` (error, with the
   exception) and the declared `on_failure` applies. The exception does not
   leave the delivery.
@@ -594,6 +597,169 @@ blindly. See
 [Retry contract](#retry-contract) for the related per-sink `idempotent` flag,
 which governs the framework's own internal fast-retry.
 
+#### Retrying for ever (`max_retries: unlimited`)
+
+Some sinks must not lose their place when the system behind them is down. If
+an HTTP service does not answer, a DLQ record for each message does not help:
+the next message fails in the same way, and the DLQ fills with messages that
+have nothing wrong. For such a sink, declare that its retries have no limit and
+let the hook decide what is an outage and what is a bad payload:
+
+```yaml
+sinks:
+  http:
+    billing_api:
+      url: https://billing.example.com/events
+      max_retries: unlimited   # no retry budget; the hook decides after every failed attempt
+      delivery_timeout: 10s    # each attempt still has its own time limit
+      on_failure: dlq          # what the hook returns for a payload the service refuses
+```
+
+```python
+import asyncio
+
+import drakkar as dk
+
+
+class BillingHandler(dk.BaseDrakkarHandler):
+    async def on_delivery_error(self, error: dk.DeliveryError) -> dk.DeliveryAction:
+        if error.sink_name != 'billing_api':
+            return error.declared_policy
+        if error.error.startswith('Client error') and "'429 " not in error.error:
+            # A 4xx answer: the service refused this payload. Trying again does not help.
+            return error.declared_policy
+        # Anything else is treated as an outage: a 5xx answer, a timeout, a
+        # refused connection, a rate limit. Wait longer after each attempt,
+        # up to 30 seconds, then try again.
+        await asyncio.sleep(min(error.attempt, 30))
+        return dk.DeliveryAction.RETRY
+```
+
+The hook gets the error as text (`error.error`), not as a status code. The
+example names what is a payload error and retries everything else, so an
+outage of a kind that nobody thought of never sends a message to the DLQ. The
+cost of that choice: a failure that never heals (a wrong URL, a redirect, a
+payload that cannot be encoded) is retried until someone fixes it, and the
+worker waits meanwhile. Turn the test round if a wrong DLQ record is the
+smaller harm for your sink.
+
+**What happens while the sink is down.** The first `RETRY` marks the sink
+down (`sink_outage_started`). From then on:
+
+- **One delivery retries.** It calls the sink, asks the hook after each
+  failure, and tries again. The other deliveries of this sink wait in line.
+  They make no attempt and call no hook, so from this moment an outage costs
+  one attempt at a time for the sink, whatever the number of results that
+  wait. A delivery whose attempt was already running at this moment ends that
+  attempt first; if it fails, its hook is asked once, and with `RETRY` it
+  joins the line.
+- **The worker takes no new work.** No partition takes a new window and no
+  stream takes its next group, for every sink and not only for this one. The
+  tasks that already run finish, and their results wait in line. The Kafka
+  fetch then pauses by the usual [backpressure](performance.md#backpressure).
+  The messages that wait keep their offsets, so nothing is lost and nothing
+  is committed past them.
+- **The first delivery that succeeds marks the sink up** (`sink_outage_ended`).
+  The deliveries in line then go on at once, and the worker takes new work
+  again.
+
+If the delivery that retries ends without a success (the hook returns `DLQ`
+or `SKIP` for its payload, or the delivery is cancelled), the next delivery in
+line takes its place. With nobody in line the sink is no longer marked down,
+and the next result makes a plain attempt.
+
+The sink is marked down only when the first failed attempt has returned and
+its hook has answered `RETRY`. Until then the worker reads at full speed, and
+every delivery that is in flight makes its own first attempt. A sink that
+fails slowly (a timeout) therefore lets more work in before the worker stops
+than a sink that refuses the connection. A short `delivery_timeout` on such a
+sink keeps that time short. The results that wait in line stay in memory
+until the sink is back.
+
+A delivery that waited in line before its first attempt does not start when
+its source message reached the DLQ meanwhile, through another sink or another
+result (`sink_not_started`, reason `message_dlq`).
+
+The rules of a sink with `max_retries: unlimited`:
+
+1. **No budget.** The hook is called after every failed attempt, and every
+   `RETRY` runs another attempt. `error.can_retry` is always true,
+   `error.retries_left` is always `sys.maxsize` (so a hook that checks
+   `retries_left > 0` keeps working), and `sink_retry_budget_spent` is never
+   logged. `error.attempt` still counts from 1.
+2. **The hook must return `RETRY`.** The default hook returns the declared
+   `on_failure` after the first attempt, as for any sink. A hook that raises is
+   logged and the declared `on_failure` applies, so a bug in the hook does not
+   turn into an endless loop.
+3. **At least 1 second between a failure and the next attempt.** The time the
+   hook takes is part of that second, so the `asyncio.sleep` above adds no
+   extra wait. Wait in the hook for anything slower: that wait is also the
+   time the worker needs to see that the service is back.
+4. **Each attempt keeps its `delivery_timeout`.** Only the number of attempts
+   has no limit.
+5. **The circuit breaker of the sink is not used.** An open circuit sends a
+   message to the DLQ with no attempt, and that is the opposite of what this
+   sink asks for. `breaker_failures` and `breaker_cooldown` have no effect on
+   it, `drakkar_sink_circuit_open` stays `0` for it, and the diagnose rule
+   `sink-breaker-open` does not fire for it. The line described above does
+   the work of the breaker.
+6. **The loop ends** when the delivery succeeds, when the hook returns `DLQ` or
+   `SKIP`, when the worker cancels the delivery (see below), and when every
+   source message of the result has reached the DLQ meanwhile through another
+   sink or another result. In the last case `RETRY` is the declared
+   `on_failure`: the message is done, and no second record is written.
+
+What it costs, and what to watch:
+
+- **One sink that is down stops the whole worker.** That is the purpose of
+  this mode. Do not use it for a sink whose results you can lose or replay
+  from the DLQ; use it for a sink without which the pipeline must not go on.
+- **A stop or a rebalance does not wait for ever.** A stop or a partition
+  revoke waits for deliveries in flight for `executor.drain_timeout`, then
+  cancels them. A cancelled delivery calls no hook and writes no DLQ record; the
+  message is read again after the restart or by the new owner of the partition.
+  A drain that times out at a stop skips the final commits of every partition,
+  so some finished messages of other partitions are also read again. While a
+  message waits for the sink, every stop takes the full
+  `executor.drain_timeout`.
+- **A window result is not protected.** The offsets of a window are complete
+  before `on_window_complete` runs, so its delivery holds no offset. The
+  result is retried while the worker runs, but a stop cancels the delivery
+  and the result is lost. Return a payload for such a sink from
+  `on_task_complete` or `on_message_complete` instead.
+- **The HTTP source is not stopped.** It takes requests during the outage. A
+  request whose result goes to the sink waits in the same line and ends at
+  `sources.http.request_timeout`.
+- **Split jobs.** A part whose delivery waits gives no result, so its job ends
+  by `split.job_timeout`, and the default `on_job_timeout` sends the request to
+  the DLQ. An aggregate sink that is down keeps the job open past
+  `split.job_timeout`, because the end of the job waits for its delivery.
+  Set `split.job_timeout` and `on_job_timeout` with that in mind before you
+  give this mode to a sink of a [split job](split.md).
+- **Every retry re-delivers the whole group** (see above). Use this mode for a
+  sink where a repeated payload is harmless.
+- **`dk-attempts`** of a DLQ record that the hook asks for later is the real
+  number of attempts, which can be large.
+- **A sink that fails for some payloads only** is marked down and up again
+  about once a second: each failure that the hook answers with `RETRY` stops
+  the worker until the next success.
+- **Signals.** The gauge `drakkar_sink_outage{sink_type, sink_name}` is `1`
+  while the sink is marked down and `0` otherwise: alert on it. `/readyz` does
+  not change, so an orchestrator does not restart a worker that waits. The log
+  lines `sink_outage_started` (warning, with the error text) and
+  `sink_outage_ended` (info, with `reason` and `seconds`) mark the outage; each
+  goes out at most once per sink per minute, with `suppressed` for the lines
+  held back. `drakkar_sink_delivery_retries_total{sink_type, sink_name}`
+  counts every retry. During the outage
+  `drakkar_window_admission_wait_seconds_total{limit="tasks"}` rises, because
+  the partition loops wait, while `drakkar_pending_tasks` can show room. The
+  log line `sink_delivery_retry` goes out at most once per sink per minute for
+  such a sink, with `suppressed` and no `retries_left`. Every retry writes a
+  `sink_error` event with the action `retry`.
+
+`sinks.defaults.max_retries: unlimited` gives the mode to every sink that does
+not set its own `max_retries`. Prefer the key on the one sink that needs it.
+
 ### Circuit Breaker
 
 Every sink has a per-instance circuit breaker that protects the
@@ -601,7 +767,9 @@ worker from hammering a persistently-failing downstream. The breaker
 operates at the **terminal-outcome** level (retries already
 spent, or the handler returned `DLQ`), so transient blips don't trip it.
 A `SKIP` is the handler's choice, not an infrastructure failure, and does
-not count.
+not count. A sink with
+[`max_retries: unlimited`](#retrying-for-ever-max_retries-unlimited) does not
+use its breaker: while it is down, its deliveries wait in line instead.
 
 **States and transitions:**
 

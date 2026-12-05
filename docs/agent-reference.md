@@ -6,7 +6,7 @@ A worker with `agent.enabled: true` serves the same entries on `GET /api/v1/agen
 
 PromQL queries keep the placeholders `{{worker}}` and `{{cluster}}`. A worker fills them from `ui.prometheus.worker_label` and `ui.prometheus.cluster_label`.
 
-Registry version: `18d9af9858a6cca3`.
+Registry version: `148835c80ed09d14`.
 
 ## Concepts
 
@@ -148,7 +148,7 @@ The poll call goes on while the source is paused, so the Kafka group does not ev
 
 Sinks write the results to Kafka, Postgres, Mongo, Redis, HTTP or files; each sink has a failure policy, retries and a circuit breaker.
 
-The result hooks return payloads for named sink instances. The worker delivers them per sink, in payload order. A failed delivery calls `on_delivery_error`, which may retry; the retries are bounded by `max_retries` of the sink. When the retries are spent the sink policy `on_failure` decides: `dlq` writes the source message to the DLQ, `skip` drops the payloads.
+The result hooks return payloads for named sink instances. The worker delivers them per sink, in payload order. A failed delivery calls `on_delivery_error`, which may retry; the retries are bounded by `max_retries` of the sink. When the retries are spent the sink policy `on_failure` decides: `dlq` writes the source message to the DLQ, `skip` drops the payloads. A sink with `max_retries: unlimited` has no bound: it retries as long as the hook returns `RETRY`, with at least 1 s between a failure and the next attempt, and its circuit breaker is not used. While such a sink is down (log events `sink_outage_started` and `sink_outage_ended`), one delivery retries, the other deliveries of the sink wait in line, and the worker takes no new work; the messages that wait keep their offsets.
 
 Each sink has a circuit breaker: after `breaker_failures` failed deliveries it opens for `breaker_cooldown`, and deliveries then follow `on_failure` at once. A sink can depend on other sinks (`depends_on`); it starts only after its dependencies delivered or skipped, and `depends_on_wait` later when one of them delivered.
 
@@ -1350,7 +1350,7 @@ Bytes held for pending tasks and their results, the byte count of the pending bu
 
 Seconds partition loops waited for room in the pending budget, by limit (tasks or bytes).
 
-**Meaning:** The time the budget held the input; the label names the limit that bound.
+**Meaning:** The time the budget held the input; the label names the limit that bound. A sink with unlimited retries that is down also makes the loops wait, and that wait is counted under tasks.
 
 **Healthy:** Low; a rate near the partition count means the loops wait most of the time.
 
@@ -1720,7 +1720,7 @@ Batched sink statements that failed and were sent again one payload at a time.
 
 Delivery retries per sink.
 
-**Meaning:** It counts the retries the handler asked for, which spend max_retries of the sink, and the quick in-call retries of an idempotent batch, which do not.
+**Meaning:** It counts the retries the handler asked for, which spend max_retries of the sink unless it is unlimited, and the quick in-call retries of an idempotent batch, which do not. A steady rise on a sink with unlimited retries means its downstream system does not answer; the worker takes no new work meanwhile.
 
 **Healthy:** Low.
 
@@ -1814,6 +1814,19 @@ The circuit breaker state of each sink, 0 closed, 0.5 half open, 1 open.
 - Open sink circuits: `drakkar_sink_circuit_open{ {{worker}} } == 1`
 
 **Related:** `rule:sink-breaker-open`
+
+### `metric:drakkar_sink_outage`
+
+1 while a sink with unlimited retries is marked down.
+
+**Meaning:** The hook of the sink answered RETRY and no delivery has succeeded since. One delivery retries, the other deliveries of the sink wait in line, and the worker takes no new work, so the lag of every partition grows until the downstream system answers again.
+
+**Healthy:** The value stays 0.
+
+**PromQL:**
+- Sinks that are down: `drakkar_sink_outage{ {{worker}} } == 1`
+
+**Related:** `concept:sinks-and-delivery`, `metric:drakkar_sink_delivery_retries_total`
 
 ### `metric:drakkar_sink_circuit_trips_total`
 
@@ -3565,7 +3578,7 @@ Set timeouts, retries and failure policies so that they agree with each other an
 **Steps:**
 1. Set executor.task_timeout above the slowest normal run of a task. Why: A timeout kills the process group and counts as a failure that on_error decides.
 2. Decide the end of a failed task with executor.on_failure (skip or dlq); implement on_error to retry, replace or decide per error, and bound its retries with executor.max_retries. Why: The default on_error returns executor.on_failure; a RETRY with no retries left, or a raising on_error, also applies it.
-3. Set sinks.defaults.on_failure (dlq or skip), max_retries and delivery_timeout, and override them on a sink that needs other values. Why: A failed delivery is retried up to max_retries, then the declared policy writes a DLQ record or skips the payloads.
+3. Set sinks.defaults.on_failure (dlq or skip), max_retries and delivery_timeout, and override them on a sink that needs other values. Why: The hook can retry a failed delivery up to max_retries times, or with no bound when max_retries is unlimited; then the declared policy writes a DLQ record or skips the payloads.
 4. Choose dlq.on_send_failure, drop or stall. Why: It decides when no DLQ record can be written; drop loses the message and commits, stall holds the offset.
 5. Keep executor.drain_timeout below sources.kafka.max_poll_interval and check that executor.task_timeout times the retries fits the time a message may take. Why: A drain that times out cancels the work and skips the final commit of every partition; the messages run again on the next owner.
 6. With arrange_stream, catch the errors of side calls inside the generator and write cleanup in try and finally. Why: A raise ends the stream and restarts the partition loop; the offset stays pending, so the partition commits nothing more until a restart or a rebalance. At a stop the generator sees GeneratorExit or CancelledError.

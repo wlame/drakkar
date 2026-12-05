@@ -634,7 +634,8 @@ Otherwise a loop of hook-level attempts runs, with `attempt` starting at 1:
    - Stats updated: `error_count += 1`, `last_error` set (URL credentials redacted).
    - `sink_deliver_errors` Prometheus counter incremented.
    - A `DeliveryError` is created with `sink_name`, `sink_type`, `error`, the failed
-     `payloads`, `attempt`, `retries_left` (the sink's `max_retries + 1 - attempt`) and
+     `payloads`, `attempt`, `retries_left` (the sink's `max_retries + 1 - attempt`, or
+     `sys.maxsize` for `max_retries: unlimited`) and
      `declared_policy` (the sink's `on_failure`).
    - The handler's `on_delivery_error(error)` hook is called. If it raises, the worker
      logs `delivery_error_hook_failed` and uses `declared_policy`.

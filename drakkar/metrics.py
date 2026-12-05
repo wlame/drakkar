@@ -606,6 +606,17 @@ sink_circuit_open = Gauge(
     ['sink_type', 'sink_name'],
 )
 
+# 1 from the first RETRY of a sink with unlimited retries until a delivery to
+# it succeeds (or nobody is left to retry). While it is 1 the worker takes no
+# new work, so this gauge is what an alert on "the pipeline waits for a sink"
+# reads. A sink with a number of retries has no series.
+sink_outage = Gauge(
+    'drakkar_sink_outage',
+    '1 while a sink with unlimited retries is marked down: one delivery retries, '
+    'the other deliveries of the sink wait and the worker takes no new work',
+    ['sink_type', 'sink_name'],
+)
+
 sink_circuit_trips = Counter(
     'drakkar_sink_circuit_trips_total',
     # Ticks on ANY transition into the open state — the initial closed→open

@@ -168,7 +168,7 @@
 - key: sinks-and-delivery
   summary: Sinks write the results to Kafka, Postgres, Mongo, Redis, HTTP or files; each sink has a failure policy, retries and a circuit breaker.
   body: |-
-    The result hooks return payloads for named sink instances. The worker delivers them per sink, in payload order. A failed delivery calls `on_delivery_error`, which may retry; the retries are bounded by `max_retries` of the sink. When the retries are spent the sink policy `on_failure` decides: `dlq` writes the source message to the DLQ, `skip` drops the payloads.
+    The result hooks return payloads for named sink instances. The worker delivers them per sink, in payload order. A failed delivery calls `on_delivery_error`, which may retry; the retries are bounded by `max_retries` of the sink. When the retries are spent the sink policy `on_failure` decides: `dlq` writes the source message to the DLQ, `skip` drops the payloads. A sink with `max_retries: unlimited` has no bound: it retries as long as the hook returns `RETRY`, with at least 1 s between a failure and the next attempt, and its circuit breaker is not used. While such a sink is down (log events `sink_outage_started` and `sink_outage_ended`), one delivery retries, the other deliveries of the sink wait in line, and the worker takes no new work; the messages that wait keep their offsets.
 
     Each sink has a circuit breaker: after `breaker_failures` failed deliveries it opens for `breaker_cooldown`, and deliveries then follow `on_failure` at once. A sink can depend on other sinks (`depends_on`); it starts only after its dependencies delivered or skipped, and `depends_on_wait` later when one of them delivered.
 

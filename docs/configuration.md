@@ -769,7 +769,7 @@ The failure policy is one set of five keys. `sinks.defaults` gives the value for
 | Field | Type | Default | Constraints | Description |
 |-------|------|---------|-------------|-------------|
 | `on_failure` | `'dlq'` \| `'skip'` | `'dlq'` | | What happens when the retry budget is spent. `dlq`: the source message goes to the DLQ and the message is done. `skip`: this sink's payloads are dropped. |
-| `max_retries` | `int` | `2` | whole number, 0 to 10 | Retries after the first attempt, spent only by a hook that returns `RETRY`. The default hook makes one attempt and then applies `on_failure`. The quick internal retry of an idempotent write does not count. |
+| `max_retries` | `int` or `unlimited` | `2` | whole number, 0 to 10, or the text `unlimited` | Retries after the first attempt, spent only by a hook that returns `RETRY`. The default hook makes one attempt and then applies `on_failure`. The quick internal retry of an idempotent write does not count. With `unlimited` there is no budget: every `RETRY` runs another attempt, at least 1 s after the failure; while the sink is down one delivery retries, the others wait and the worker takes no new work; the circuit breaker of the sink is not used. See [Retrying for ever](sinks.md#retrying-for-ever-max_retries-unlimited). |
 | `delivery_timeout` | duration | `30s` | > `0` | Budget for one delivery, framework-internal retries included, and for one `close()` at shutdown. See [Delivery timeout](#delivery-timeout). |
 | `breaker_failures` | `int` | `5` | >= 1 | Consecutive terminal failures that trip the circuit breaker. See [Circuit breaker](#circuit-breaker). |
 | `breaker_cooldown` | duration | `30s` | >= `0` | How long the breaker stays open before one probe delivery goes through. |

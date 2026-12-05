@@ -61,6 +61,12 @@ _REDIS_SCRIPT_NAME_RE = _PG_STATEMENT_NAME_RE
 # ``sinks.defaults``.
 ON_FAILURE_CHOICES = ('dlq', 'skip')
 MAX_RETRIES_LIMIT = 10
+# The ``max_retries`` value of a sink whose hook may retry for ever: no retry
+# budget, no circuit breaker for that sink, and no new work while it is down.
+UNLIMITED_RETRIES = 'unlimited'
+# The integer branch comes first, so the config metadata shows the key as an
+# integer; the range of the number is checked by ``_check_retry_limit``.
+RetryLimit = int | Literal['unlimited']
 DEFAULTED_POLICY_KEYS = ('on_failure', 'max_retries', 'delivery_timeout', 'breaker_failures', 'breaker_cooldown')
 POLICY_KEYS = (*DEFAULTED_POLICY_KEYS, 'depends_on', 'depends_on_wait')
 
@@ -68,6 +74,23 @@ POLICY_KEYS = (*DEFAULTED_POLICY_KEYS, 'depends_on', 'depends_on_wait')
 # the value the field would hold (``3.0`` and ``'3'`` are 3; ``2.5`` is left to
 # the field, whose integer message names the path).
 _WHOLE_NUMBER = TypeAdapter(int)
+
+
+def max_retries_message(path: str) -> str:
+    """The load message of a ``max_retries`` at ``path`` that is neither a number in range nor ``unlimited``."""
+    return f'{path}.max_retries must be a whole number from 0 to {MAX_RETRIES_LIMIT}, or {UNLIMITED_RETRIES}'
+
+
+def _check_retry_limit(value: RetryLimit | None) -> RetryLimit | None:
+    """Refuse a number outside 0 to ``MAX_RETRIES_LIMIT`` in a model that code builds.
+
+    A loaded config never reaches the raise: ``check_instance_policy`` ran
+    on the raw input first, with the message that names the path.
+    """
+    if isinstance(value, int) and not 0 <= value <= MAX_RETRIES_LIMIT:
+        raise ValueError(f'max_retries must be a whole number from 0 to {MAX_RETRIES_LIMIT}, or {UNLIMITED_RETRIES}')
+    return value
+
 
 DLQ_PROVIDER_KAFKA = 'kafka'
 
@@ -83,14 +106,15 @@ class SinkDefaults(ConfigModel):
             'payloads and goes on.'
         ),
     )
-    max_retries: int = Field(
+    max_retries: RetryLimit = Field(
         default=2,
-        ge=0,
-        le=MAX_RETRIES_LIMIT,
         description=(
-            'Retries after the first attempt, a whole number from 0 to 10 (2 = 3 attempts). '
+            'Retries after the first attempt, a whole number from 0 to 10 (2 = 3 attempts), or unlimited. '
             'on_delivery_error returning RETRY spends one; the quick internal retries of an '
-            'idempotent write are not counted.'
+            'idempotent write are not counted. With unlimited there is no budget: the hook decides after '
+            'every failed attempt and RETRY always runs another attempt, at least 1 s after the failure. '
+            'While such a sink is down, one delivery retries, the other deliveries of the sink wait in '
+            'line, and the worker takes no new work. The circuit breaker of the sink is not used.'
         ),
     )
     delivery_timeout: Duration = Field(
@@ -120,6 +144,8 @@ class SinkDefaults(ConfigModel):
         ),
     )
 
+    _retry_limit_in_range = field_validator('max_retries')(_check_retry_limit)
+
 
 class SinkInstanceConfig(ConfigModel):
     """The policy keys of one sink instance; a key not given reads ``sinks.defaults``.
@@ -132,11 +158,11 @@ class SinkInstanceConfig(ConfigModel):
         default=None,
         description="This sink's on_failure. Not given: sinks.defaults.on_failure.",
     )
-    max_retries: int | None = Field(
+    max_retries: RetryLimit | None = Field(
         default=None,
-        ge=0,
-        le=MAX_RETRIES_LIMIT,
-        description="This sink's max_retries, a whole number from 0 to 10. Not given: sinks.defaults.max_retries.",
+        description=(
+            "This sink's max_retries, a whole number from 0 to 10, or unlimited. Not given: sinks.defaults.max_retries."
+        ),
     )
     delivery_timeout: Duration | None = Field(
         default=None,
@@ -169,6 +195,8 @@ class SinkInstanceConfig(ConfigModel):
         ),
     )
 
+    _retry_limit_in_range = field_validator('max_retries')(_check_retry_limit)
+
 
 class SinkPolicy(ConfigModel):
     """The resolved policy of one sink instance, as the delivery reads it."""
@@ -176,12 +204,17 @@ class SinkPolicy(ConfigModel):
     model_config = ConfigDict(frozen=True)
 
     on_failure: Literal['dlq', 'skip']
-    max_retries: int
+    max_retries: RetryLimit
     delivery_timeout: float
     breaker_failures: int
     breaker_cooldown: float
     depends_on: tuple[str, ...]
     depends_on_wait: float = 0.0
+
+    @property
+    def retries_are_unlimited(self) -> bool:
+        """True when ``max_retries`` is ``unlimited``: no retry budget, and a retry lane in place of the breaker."""
+        return self.max_retries == UNLIMITED_RETRIES
 
     @classmethod
     def of(cls, instance: SinkInstanceConfig, defaults: SinkDefaults) -> 'SinkPolicy':
@@ -196,21 +229,26 @@ class SinkPolicy(ConfigModel):
 def check_instance_policy(path: str, raw: Mapping[str, Any]) -> None:
     """Refuse a bad ``on_failure`` or ``max_retries`` in the raw leaf at ``path``, with the pinned message.
 
-    A key with no value is not given. A ``max_retries`` that is not a whole
-    number is left to the field's integer rule. ``depends_on`` references are checked once every instance
-    is known (``SinksConfig.check_dependencies``).
+    A key with no value is not given. ``max_retries`` is a whole number in
+    range or the text ``unlimited``; any other text gets the pinned message,
+    and a value of another kind that is not a whole number (``2.5``, a list)
+    is left to the field's own rule. ``depends_on`` references are checked
+    once every instance is known (``SinksConfig.check_dependencies``).
     """
     on_failure = raw.get('on_failure')
     if on_failure is not None and on_failure not in ON_FAILURE_CHOICES:
         raise ValueError(f"{path}.on_failure must be dlq or skip, got '{on_failure}'")
-    if raw.get('max_retries') is None:
+    max_retries = raw.get('max_retries')
+    if max_retries is None or (isinstance(max_retries, str) and max_retries == UNLIMITED_RETRIES):
         return
     try:
-        retries = _WHOLE_NUMBER.validate_python(raw['max_retries'])
+        retries = _WHOLE_NUMBER.validate_python(max_retries)
     except ValidationError:
+        if isinstance(max_retries, str):
+            raise ValueError(max_retries_message(path)) from None
         return
     if not 0 <= retries <= MAX_RETRIES_LIMIT:
-        raise ValueError(f'{path}.max_retries must be a whole number from 0 to {MAX_RETRIES_LIMIT}')
+        raise ValueError(max_retries_message(path))
 
 
 def find_dependency_cycle(graph: Mapping[str, list[str]]) -> list[str] | None:

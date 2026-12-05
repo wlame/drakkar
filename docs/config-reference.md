@@ -212,7 +212,7 @@ A Kafka, Postgres, Mongo or Redis sink names a connection under [`connections`](
 sinks:
   defaults:
     on_failure: dlq                # dlq | skip: when the retry budget is spent. env: DK_SINKS__DEFAULTS__ON_FAILURE
-    max_retries: 2                 # 0-10: retries after the first attempt, spent only by a hook that returns RETRY (the default hook makes one attempt, then applies on_failure). env: DK_SINKS__DEFAULTS__MAX_RETRIES
+    max_retries: 2                 # 0-10, or unlimited: retries after the first attempt, spent only by a hook that returns RETRY (the default hook makes one attempt, then applies on_failure); unlimited has no budget, stops new work while the sink is down, and does not use the circuit breaker. env: DK_SINKS__DEFAULTS__MAX_RETRIES
     delivery_timeout: 30s          # budget for one deliver() and one close(). env: DK_SINKS__DEFAULTS__DELIVERY_TIMEOUT  · reasonable: 10s–2m
     breaker_failures: 5            # consecutive terminal failures to trip the circuit breaker. env: DK_SINKS__DEFAULTS__BREAKER_FAILURES  · reasonable: 3–10
     breaker_cooldown: 30s          # time open before the half-open probe. env: DK_SINKS__DEFAULTS__BREAKER_COOLDOWN  · reasonable: 10s–2m

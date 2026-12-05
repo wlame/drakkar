@@ -306,7 +306,7 @@
 
 - key: drakkar_window_admission_wait_seconds_total
   summary: Seconds partition loops waited for room in the pending budget, by limit (tasks or bytes).
-  meaning: The time the budget held the input; the label names the limit that bound.
+  meaning: The time the budget held the input; the label names the limit that bound. A sink with unlimited retries that is down also makes the loops wait, and that wait is counted under tasks.
   healthy: Low; a rate near the partition count means the loops wait most of the time.
   promql:
     - title: Waiting loops on average
@@ -587,7 +587,7 @@
 
 - key: drakkar_sink_delivery_retries_total
   summary: Delivery retries per sink.
-  meaning: It counts the retries the handler asked for, which spend max_retries of the sink, and the quick in-call retries of an idempotent batch, which do not.
+  meaning: It counts the retries the handler asked for, which spend max_retries of the sink unless it is unlimited, and the quick in-call retries of an idempotent batch, which do not. A steady rise on a sink with unlimited retries means its downstream system does not answer; the worker takes no new work meanwhile.
   healthy: Low.
   related:
     - concept:sinks-and-delivery
@@ -657,6 +657,17 @@
       query: 'drakkar_sink_circuit_open{ {{worker}} } == 1'
   related:
     - rule:sink-breaker-open
+
+- key: drakkar_sink_outage
+  summary: 1 while a sink with unlimited retries is marked down.
+  meaning: The hook of the sink answered RETRY and no delivery has succeeded since. One delivery retries, the other deliveries of the sink wait in line, and the worker takes no new work, so the lag of every partition grows until the downstream system answers again.
+  healthy: The value stays 0.
+  promql:
+    - title: Sinks that are down
+      query: 'drakkar_sink_outage{ {{worker}} } == 1'
+  related:
+    - concept:sinks-and-delivery
+    - metric:drakkar_sink_delivery_retries_total
 
 - key: drakkar_sink_circuit_trips_total
   summary: Transitions of a sink circuit into the open state.

@@ -593,6 +593,9 @@ class AppLifecycle:
             max_tasks=app._config.executor.max_pending_tasks,
             max_bytes=app._config.executor.max_pending_bytes,
         )
+        # A sink with unlimited retries that is down closes the budget, so
+        # no partition loop takes work that could not be delivered.
+        app._sink_manager.attach_intake(app._pending_budget)
         # Start the exit watcher now rather than at the first task, so a host
         # that cannot watch says so at startup (a backend the kernel refused
         # has also logged its reason). Without a watcher, task run times are

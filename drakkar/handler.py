@@ -736,12 +736,19 @@ class BaseDrakkarHandler(Generic[InputT, OutputT, HttpRequestT, HttpResponseT]):
         open circuit, where the declared policy decides alone). The error
         carries the sink name and type, the error text, the payloads, the
         attempt (from 1), the retries left of the sink's ``max_retries``
-        and the sink's declared ``on_failure``.
+        and the sink's declared ``on_failure``; ``error.can_retry`` says
+        whether RETRY runs another attempt.
 
         Return:
             DeliveryAction.DLQ — write the source message to the DLQ; the message is done
             DeliveryAction.RETRY — deliver again; with no retries left the declared policy applies
             DeliveryAction.SKIP — drop this sink's payloads, continue
+
+        A sink with ``max_retries: unlimited`` retries as long as the hook
+        returns RETRY. Wait in the hook before you return RETRY (for example
+        ``await asyncio.sleep(min(error.attempt, 30))``); without a wait the
+        next attempt starts 1 s after the failure. While it retries, the
+        other deliveries of the sink wait and the worker takes no new work.
 
         Default: the sink's declared ``on_failure`` (``error.declared_policy``).
         A hook that raises is logged and the declared policy applies.

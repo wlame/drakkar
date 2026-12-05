@@ -473,6 +473,11 @@ keep up with the input. It works in two stages, each in its own unit:
 The two stages chain: when the budget is full, loops stop taking windows,
 the queues fill, and the fetch pauses by itself.
 
+A sink with [`max_retries: unlimited`](sinks.md#retrying-for-ever-max_retries-unlimited)
+that is down closes the first stage whatever room the budget has: no loop
+takes a window until a delivery to that sink succeeds. The wait is counted
+under `limit="tasks"` of `drakkar_window_admission_wait_seconds_total`.
+
 ### Pending tasks and pending bytes
 
 **Pending tasks** are the tasks created by `arrange()` or by an `on_error`

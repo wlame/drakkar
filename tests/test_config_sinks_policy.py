@@ -16,7 +16,9 @@ from drakkar.config import (
     MongoSinkConfig,
     PostgresSinkConfig,
     RedisSinkConfig,
+    SinkDefaults,
     SinksConfig,
+    load_config,
 )
 from drakkar.config.sinks import DEFAULT_SINK_POLICY, DEFAULTED_POLICY_KEYS
 from tests.conftest import kafka_connections
@@ -123,6 +125,72 @@ def test_max_retries_bounds_and_whole_number_fraction_keeps_the_integer_rule():
 
     assert 'sinks.kafka.results.max_retries' in text
     assert 'fractional part' in text
+
+
+def test_max_retries_out_of_range_message_names_unlimited():
+    text = _load_error(sinks=_kafka_sinks(results={'max_retries': 11}))
+
+    assert 'sinks.kafka.results.max_retries must be a whole number from 0 to 10, or unlimited' in text
+
+
+def test_max_retries_unlimited_on_a_sink_wins_over_a_number_in_the_defaults():
+    config = _config(sinks={'defaults': {'max_retries': 5}, **_kafka_sinks(results={'max_retries': 'unlimited'})})
+
+    policy = config.sinks.policy_of('kafka', 'results')
+
+    assert config.sinks.kafka['results'].max_retries == 'unlimited'
+    assert policy.max_retries == 'unlimited'
+    assert policy.retries_are_unlimited
+
+
+def test_max_retries_unlimited_in_the_defaults_is_read_by_a_sink_that_gives_none():
+    config = _config(
+        sinks={'defaults': {'max_retries': 'unlimited'}, **_kafka_sinks(results={}, audit={'max_retries': 0})}
+    )
+
+    assert config.sinks.policy_of('kafka', 'results').retries_are_unlimited
+    assert config.sinks.policy_of('kafka', 'audit').max_retries == 0
+    assert not config.sinks.policy_of('kafka', 'audit').retries_are_unlimited
+
+
+def test_a_number_of_retries_is_not_unlimited():
+    assert not DEFAULT_SINK_POLICY.retries_are_unlimited
+
+
+@pytest.mark.parametrize('value', ['forever', 'Unlimited', 'unlimited ', '', '2.5'])
+def test_max_retries_text_that_is_not_unlimited_gets_the_pinned_message(value):
+    text = _load_error(sinks=_kafka_sinks(results={'max_retries': value}))
+
+    assert 'sinks.kafka.results.max_retries must be a whole number from 0 to 10, or unlimited' in text
+
+
+def test_max_retries_unknown_text_in_the_defaults_names_the_defaults_path():
+    text = _load_error(sinks={'defaults': {'max_retries': 'forever'}})
+
+    assert 'sinks.defaults.max_retries must be a whole number from 0 to 10, or unlimited' in text
+
+
+def test_max_retries_unlimited_loads_from_the_environment(tmp_path, monkeypatch):
+    config_file = tmp_path / 'drakkar.yaml'
+    config_file.write_text(
+        'sources:\n  kafka:\n    enabled: true\n'
+        'connections:\n  kafka:\n    main: {}\n'
+        'sinks:\n  http:\n    api:\n      url: https://api.example.com/results\n'
+        'ui:\n  release:\n    enabled: false\n'
+    )
+    monkeypatch.setenv('DK_SINKS__HTTP__API__MAX_RETRIES', 'unlimited')
+
+    config = load_config(config_file)
+
+    assert config.sinks.policy_of('http', 'api').retries_are_unlimited
+
+
+@pytest.mark.parametrize('model', [SinkDefaults, KafkaSinkConfig])
+def test_a_policy_model_built_in_code_refuses_a_number_out_of_range(model):
+    keys = {'topic': 'out'} if model is KafkaSinkConfig else {}
+
+    with pytest.raises(ValidationError, match='max_retries must be a whole number from 0 to 10, or unlimited'):
+        model(max_retries=11, **keys)
 
 
 def test_depends_on_wait_defaults_to_no_wait_and_loads_a_duration():
@@ -279,6 +347,10 @@ def test_executor_on_failure_values():
 NEW_VALIDATION_CASES = [
     'sink_on_failure_unknown',
     'sink_max_retries_above_ten',
+    'sink_max_retries_below_zero',
+    'sink_max_retries_unknown_text',
+    'sink_max_retries_unlimited_in_another_letter_case',
+    'sink_defaults_max_retries_unknown_text',
     'sink_max_retries_fraction',
     'sink_depends_on_unknown',
     'sink_depends_on_self',
@@ -291,6 +363,8 @@ NEW_LOAD_VALUE_CASES = [
     'sink_depends_on_default_empty',
     'http_sink_max_retries_not_given',
     'sink_max_retries_whole_float',
+    'sink_max_retries_unlimited',
+    'sink_defaults_max_retries_unlimited',
     'sink_depends_on_loads',
     'executor_on_failure_default_skip',
 ]

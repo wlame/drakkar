@@ -943,13 +943,14 @@ Called after every failed attempt of a sink's `deliver()`. See [Delivery Lifecyc
 | `error`           | `str`             | The error text, URL credentials redacted |
 | `payloads`        | `list[BaseModel]` | The payloads of the failed group |
 | `attempt`         | `int`             | The failed attempt, from 1. The quick internal retries of an idempotent write are not counted. |
-| `retries_left`    | `int`             | Retries left of the sink's `max_retries` |
+| `retries_left`    | `int`             | Retries left of the sink's `max_retries`; always `sys.maxsize` when it is `unlimited` |
+| `can_retry`       | `bool` (property) | True when `RETRY` runs another attempt: a retry is left, or the retries are unlimited |
 | `declared_policy` | `DeliveryAction`  | The sink's `on_failure`: `DLQ` or `SKIP` |
 
 | Return value           | Behavior                                           |
 |------------------------|----------------------------------------------------|
 | `DeliveryAction.DLQ`   | Write the source message to the [dead letter queue](sinks.md#dead-letter-queue); the message is done |
-| `DeliveryAction.RETRY` | Re-deliver the whole group while `retries_left > 0` |
+| `DeliveryAction.RETRY` | Re-deliver the whole group while `error.can_retry`; a sink with [`max_retries: unlimited`](sinks.md#retrying-for-ever-max_retries-unlimited) retries as long as the hook returns `RETRY` |
 | `DeliveryAction.SKIP`  | Drop this sink's payloads, continue                |
 
 - The default `on_delivery_error` returns `error.declared_policy`, so a

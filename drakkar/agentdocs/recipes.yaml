@@ -381,7 +381,7 @@
     - do: Decide the end of a failed task with executor.on_failure (skip or dlq); implement on_error to retry, replace or decide per error, and bound its retries with executor.max_retries.
       why: The default on_error returns executor.on_failure; a RETRY with no retries left, or a raising on_error, also applies it.
     - do: Set sinks.defaults.on_failure (dlq or skip), max_retries and delivery_timeout, and override them on a sink that needs other values.
-      why: A failed delivery is retried up to max_retries, then the declared policy writes a DLQ record or skips the payloads.
+      why: The hook can retry a failed delivery up to max_retries times, or with no bound when max_retries is unlimited; then the declared policy writes a DLQ record or skips the payloads.
     - do: Choose dlq.on_send_failure, drop or stall.
       why: It decides when no DLQ record can be written; drop loses the message and commits, stall holds the offset.
     - do: Keep executor.drain_timeout below sources.kafka.max_poll_interval and check that executor.task_timeout times the retries fits the time a message may take.

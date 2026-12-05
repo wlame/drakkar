@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from collections.abc import Iterator
 from unittest.mock import AsyncMock
 
@@ -18,6 +19,7 @@ from drakkar.config import DrakkarConfig, RecorderConfig, SinkPolicy
 from drakkar.config.sinks import DEFAULT_SINK_POLICY
 from drakkar.handler import BaseDrakkarHandler
 from drakkar.models import (
+    UNLIMITED_RETRIES_LEFT,
     CollectResult,
     DeliveryAction,
     DeliveryError,
@@ -114,7 +116,7 @@ class CollectingRecorder(EventWriter):
 
 
 def policy(
-    on_failure: str = 'dlq', max_retries: int = 2, depends_on: tuple[str, ...] = (), depends_on_wait: float = 0.0
+    on_failure: str = 'dlq', max_retries: int | str = 2, depends_on: tuple[str, ...] = (), depends_on_wait: float = 0.0
 ) -> SinkPolicy:
     return DEFAULT_SINK_POLICY.model_copy(
         update={
@@ -671,6 +673,754 @@ async def test_retry_past_the_budget_applies_the_declared_policy():
     assert spent[0]['on_failure'] == 'dlq'
 
 
+# --- Unlimited retries ---
+
+
+class RecoveringSink(FakeSink):
+    """A sink whose first ``failures`` deliveries raise."""
+
+    def __init__(self, name: str, sink_type: str, failures: int) -> None:
+        super().__init__(name, sink_type)
+        self.failures_left = failures
+        self.attempts = 0
+
+    async def deliver(self, payloads: list[BaseModel]) -> None:
+        self.attempts += 1
+        if self.failures_left > 0:
+            self.failures_left -= 1
+            raise RuntimeError(f'{self.sink_type} is down')
+        self.delivered.append(payloads)
+
+
+class GatedSink(FakeSink):
+    """A sink that is down until ``up`` is set; it keeps the ``value`` of every payload it was asked to deliver."""
+
+    def __init__(self, name: str, sink_type: str) -> None:
+        super().__init__(name, sink_type)
+        self.up = False
+        self.attempted: list[int] = []
+
+    async def deliver(self, payloads: list[BaseModel]) -> None:
+        self.attempted.extend(payload.data.value for payload in payloads)  # ty: ignore[unresolved-attribute]
+        if not self.up:
+            raise RuntimeError(f'{self.sink_type} is down')
+        self.delivered.append(payloads)
+
+
+class CountingIntake:
+    """The manager's intake hold: counts the holds that are open and every ``hold`` call."""
+
+    def __init__(self) -> None:
+        self.open = 0
+        self.hold_calls = 0
+
+    def hold(self) -> None:
+        self.open += 1
+        self.hold_calls += 1
+
+    def unhold(self) -> None:
+        self.open -= 1
+
+
+@pytest.fixture
+def no_retry_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unlimited retries with no wait between attempts, for the tests that do not look at the wait."""
+    monkeypatch.setattr(manager_module, 'UNLIMITED_RETRY_MIN_WAIT_SECONDS', 0.0)
+
+
+@pytest.fixture
+def retry_waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Every real wait the code under test asks for, in seconds; the wait itself is one loop turn."""
+    waits: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def recorded_sleep(seconds: float, *args, **kwargs) -> None:
+        if seconds > 0:
+            waits.append(seconds)
+        await real_sleep(0)
+
+    monkeypatch.setattr(manager_module.asyncio, 'sleep', recorded_sleep)
+    return waits
+
+
+def one_kafka_payload(value: int = 1) -> CollectResult:
+    return CollectResult(kafka=[KafkaPayload(data=Data(value=value))])
+
+
+async def always_retry(error: DeliveryError) -> DeliveryAction:
+    return DeliveryAction.RETRY
+
+
+async def loop_turns(count: int = 30) -> None:
+    """Give every waiting task ``count`` turns of the event loop."""
+    for _ in range(count):
+        await asyncio.sleep(0)
+
+
+async def until(condition, turns: int = 2000) -> None:
+    """Turn the event loop until ``condition()`` is true; fail when it does not come."""
+    for _ in range(turns):
+        if condition():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError('the condition did not come')
+
+
+def unlimited_manager(sink: FakeSink, on_failure: str = 'dlq', dlq: RecordingDLQ | None = None):
+    """A manager with one sink whose retries are unlimited, and the intake it holds."""
+    intake = CountingIntake()
+    mgr = manager_with((sink, policy(on_failure=on_failure, max_retries='unlimited')), dlq=dlq)
+    mgr.attach_intake(intake)
+    return mgr, intake
+
+
+def start_delivery(mgr: SinkManager, hook, value: int) -> asyncio.Task:
+    return asyncio.create_task(
+        mgr.deliver_all(one_kafka_payload(value), hook, 0, message_context=message_context(value))
+    )
+
+
+@pytest.mark.parametrize(
+    ('retries_left', 'expected'), [(2, True), (1, True), (0, False), (UNLIMITED_RETRIES_LEFT, True)]
+)
+def test_delivery_error_can_retry(retries_left, expected):
+    error = DeliveryError(sink_name='out', sink_type='kafka', error='boom', retries_left=retries_left)
+
+    assert error.can_retry is expected
+
+
+async def test_unlimited_retries_run_past_the_largest_budget_until_the_sink_recovers(no_retry_wait):
+    sink = RecoveringSink('out', 'kafka', failures=25)
+    dlq = RecordingDLQ()
+    seen: list[tuple[int, int, bool]] = []
+
+    async def hook_written_for_a_budget(error: DeliveryError) -> DeliveryAction:
+        seen.append((error.attempt, error.retries_left, error.can_retry))
+        return DeliveryAction.RETRY if error.retries_left > 0 else DeliveryAction.DLQ
+
+    mgr, _ = unlimited_manager(sink, dlq=dlq)
+
+    with capture_logs() as logs:
+        outcomes = await mgr.deliver_all(
+            one_kafka_payload(), hook_written_for_a_budget, 0, message_context=message_context()
+        )
+
+    assert outcomes == {KAFKA: DeliveryOutcome.DELIVERED}
+    assert sink.attempts == 26
+    assert seen == [(attempt, UNLIMITED_RETRIES_LEFT, True) for attempt in range(1, 26)]
+    assert dlq.sent == []
+    assert not [entry for entry in logs if entry['event'] == 'sink_retry_budget_spent']
+
+
+@pytest.mark.parametrize(
+    ('answer', 'expected'),
+    [(DeliveryAction.SKIP, DeliveryOutcome.SKIPPED), (DeliveryAction.DLQ, DeliveryOutcome.DLQ)],
+)
+async def test_unlimited_retries_end_when_the_hook_returns_another_action(no_retry_wait, answer, expected):
+    sink = FakeSink('out', 'kafka')
+    sink.fail = True
+    dlq = RecordingDLQ()
+
+    async def hook(error: DeliveryError) -> DeliveryAction:
+        return DeliveryAction.RETRY if error.attempt < 3 else answer
+
+    mgr, _ = unlimited_manager(sink, dlq=dlq)
+
+    outcomes = await mgr.deliver_all(one_kafka_payload(), hook, 0, message_context=message_context())
+
+    assert outcomes == {KAFKA: expected}
+    assert [record.attempts for record, _ in dlq.sent] == ([3] if answer is DeliveryAction.DLQ else [])
+
+
+async def test_unlimited_retries_a_raising_hook_applies_the_declared_policy(no_retry_wait):
+    sink = FakeSink('out', 'kafka')
+    sink.fail = True
+
+    async def hook(error: DeliveryError) -> DeliveryAction:
+        if error.attempt < 2:
+            return DeliveryAction.RETRY
+        raise ValueError('handler bug')
+
+    mgr, intake = unlimited_manager(sink, on_failure='skip')
+
+    outcomes = await mgr.deliver_all(one_kafka_payload(), hook, 0, message_context=message_context())
+
+    assert outcomes == {KAFKA: DeliveryOutcome.SKIPPED}
+    assert (mgr.sinks_down, intake.open) == ([], 0)
+
+
+async def test_unlimited_retry_waits_the_minimum_after_a_hook_that_answers_at_once(retry_waits):
+    sink = RecoveringSink('out', 'kafka', failures=3)
+    mgr, _ = unlimited_manager(sink)
+
+    await mgr.deliver_all(one_kafka_payload(), always_retry, 0, message_context=message_context())
+
+    assert len(retry_waits) == 3
+    assert all(0.9 < wait <= manager_module.UNLIMITED_RETRY_MIN_WAIT_SECONDS for wait in retry_waits)
+
+
+async def test_unlimited_retry_adds_no_wait_after_a_hook_that_waited_longer(retry_waits, monkeypatch):
+    monkeypatch.setattr(manager_module, 'UNLIMITED_RETRY_MIN_WAIT_SECONDS', 0.01)
+    sink = RecoveringSink('out', 'kafka', failures=2)
+
+    async def slow_hook(error: DeliveryError) -> DeliveryAction:
+        # The hook's own backoff. A thread wait, so the patched asyncio.sleep does not record it.
+        await asyncio.to_thread(time.sleep, 0.03)
+        return DeliveryAction.RETRY
+
+    mgr, _ = unlimited_manager(sink)
+
+    outcomes = await mgr.deliver_all(one_kafka_payload(), slow_hook, 0, message_context=message_context())
+
+    assert outcomes == {KAFKA: DeliveryOutcome.DELIVERED}
+    assert retry_waits == []
+
+
+async def test_an_unlimited_retry_always_gives_the_event_loop_a_turn(no_retry_wait):
+    """With no wait left, a sink that fails at once and a hook that answers at once must not starve the loop."""
+    sink = FakeSink('out', 'kafka')
+    sink.fail = True
+    mgr, _ = unlimited_manager(sink)
+
+    delivery = start_delivery(mgr, always_retry, 1)
+    await loop_turns()
+    delivery.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await delivery
+
+
+async def test_a_retry_with_a_budget_does_not_wait(retry_waits):
+    sink = RecoveringSink('out', 'kafka', failures=2)
+    mgr = manager_with((sink, policy(max_retries=2)))
+
+    outcomes = await mgr.deliver_all(one_kafka_payload(), always_retry, 0, message_context=message_context())
+
+    assert outcomes == {KAFKA: DeliveryOutcome.DELIVERED}
+    assert retry_waits == []
+
+
+async def test_unlimited_retries_do_not_use_the_circuit_breaker(no_retry_wait):
+    """Failures that the hook ends never open the circuit, so the next message still gets its attempt."""
+    sink = RecoveringSink('out', 'kafka', failures=4)
+    dlq = RecordingDLQ()
+    hook = AsyncMock(return_value=DeliveryAction.DLQ)
+    unlimited = policy(max_retries='unlimited').model_copy(update={'breaker_failures': 1})
+    mgr = manager_with((sink, unlimited), dlq=dlq)
+
+    outcomes = [
+        await mgr.deliver_all(one_kafka_payload(), hook, 0, message_context=message_context(offset))
+        for offset in range(5)
+    ]
+
+    assert outcomes == [{KAFKA: DeliveryOutcome.DLQ}] * 4 + [{KAFKA: DeliveryOutcome.DELIVERED}]
+    assert sink.attempts == 5
+    assert hook.await_count == 4
+    assert sink.circuit_state == 'closed'
+    assert [record.error for record, _ in dlq.sent] == ['kafka is down'] * 4
+
+
+async def test_unlimited_retries_do_not_ask_the_circuit_gate():
+    """A gate that would refuse every delivery is not asked for a sink with unlimited retries."""
+    sink = FakeSink('out', 'kafka')
+    sink.should_skip_delivery = lambda: True  # ty: ignore[invalid-assignment]
+    mgr, _ = unlimited_manager(sink)
+
+    outcomes = await mgr.deliver_all(one_kafka_payload(), always_retry, 0, message_context=message_context())
+
+    assert outcomes == {KAFKA: DeliveryOutcome.DELIVERED}
+
+
+async def test_a_budget_with_the_same_failures_opens_the_circuit(no_retry_wait):
+    """The twin of the breaker test above with a number of retries: the second message gets no attempt."""
+    sink = RecoveringSink('out', 'kafka', failures=4)
+    dlq = RecordingDLQ()
+    hook = AsyncMock(return_value=DeliveryAction.DLQ)
+    bounded = policy(max_retries=2).model_copy(update={'breaker_failures': 1})
+    mgr = manager_with((sink, bounded), dlq=dlq)
+
+    for offset in range(2):
+        await mgr.deliver_all(one_kafka_payload(), hook, 0, message_context=message_context(offset))
+
+    assert sink.attempts == 1
+    assert [record.error for record, _ in dlq.sent] == ['kafka is down', CIRCUIT_OPEN_ERROR]
+
+
+# --- Unlimited retries: one delivery retries, the others wait in line, the worker takes no new work ---
+
+
+async def test_while_a_sink_is_down_one_delivery_retries_and_the_others_wait_without_an_attempt(no_retry_wait):
+    sink = GatedSink('out', 'kafka')
+    mgr, intake = unlimited_manager(sink)
+    asked: list[int] = []
+
+    async def hook(error: DeliveryError) -> DeliveryAction:
+        asked.append(error.payloads[0].data.value)  # ty: ignore[unresolved-attribute]
+        return DeliveryAction.RETRY
+
+    first = start_delivery(mgr, hook, 1)
+    await until(lambda: mgr.sinks_down == ['kafka/out'])
+    later = [start_delivery(mgr, hook, value) for value in (2, 3)]
+    await loop_turns()
+
+    assert set(sink.attempted) == {1}
+    assert set(asked) == {1}
+    assert (intake.open, intake.hold_calls) == (1, 1)
+
+    sink.up = True
+    outcomes = await asyncio.gather(first, *later)
+
+    assert outcomes == [{KAFKA: DeliveryOutcome.DELIVERED}] * 3
+    assert (sink.attempted.count(2), sink.attempted.count(3)) == (1, 1)
+    assert set(asked) == {1}
+    assert (mgr.sinks_down, intake.open, intake.hold_calls) == ([], 0, 1)
+
+
+async def test_deliveries_that_fail_together_ask_the_hook_once_each_then_only_one_retries(no_retry_wait):
+    sink = GatedSink('out', 'kafka')
+    mgr, intake = unlimited_manager(sink)
+    asked: list[int] = []
+    all_in_flight = asyncio.Event()
+    fail = sink.deliver
+
+    async def fail_when_all_are_in_flight(payloads: list[BaseModel]) -> None:
+        # The first three attempts are in flight together, as at the start of a real outage.
+        if not all_in_flight.is_set():
+            await all_in_flight.wait()
+        await fail(payloads)
+
+    sink.deliver = fail_when_all_are_in_flight  # ty: ignore[invalid-assignment]
+
+    async def hook(error: DeliveryError) -> DeliveryAction:
+        asked.append(error.payloads[0].data.value)  # ty: ignore[unresolved-attribute]
+        return DeliveryAction.RETRY
+
+    deliveries = [start_delivery(mgr, hook, value) for value in (1, 2, 3)]
+    await loop_turns()
+    all_in_flight.set()
+    await until(lambda: mgr.sinks_down == ['kafka/out'] and len(set(asked)) == 3)
+    await loop_turns()
+
+    # Each delivery made its own first attempt; after that only the one in the lane goes on.
+    waiting = [value for value in (1, 2, 3) if sink.attempted.count(value) == 1]
+    assert len(waiting) == 2
+    assert all(asked.count(value) == 1 for value in waiting)
+    assert (intake.open, intake.hold_calls) == (1, 1)
+
+    sink.up = True
+    outcomes = await asyncio.gather(*deliveries)
+
+    assert outcomes == [{KAFKA: DeliveryOutcome.DELIVERED}] * 3
+    # A delivery that waited tries once more, at once, when the sink is up again.
+    assert all(sink.attempted.count(value) == 2 for value in waiting)
+    assert (mgr.sinks_down, intake.open) == ([], 0)
+
+
+async def test_when_the_retrying_delivery_gives_up_the_next_in_line_takes_over_and_the_sink_stays_down(no_retry_wait):
+    sink = GatedSink('out', 'kafka')
+    mgr, intake = unlimited_manager(sink, on_failure='skip')
+    give_up_on: set[int] = set()
+
+    async def hook(error: DeliveryError) -> DeliveryAction:
+        value = error.payloads[0].data.value  # ty: ignore[unresolved-attribute]
+        return DeliveryAction.SKIP if value in give_up_on else DeliveryAction.RETRY
+
+    first = start_delivery(mgr, hook, 1)
+    await until(lambda: mgr.sinks_down == ['kafka/out'])
+    second = start_delivery(mgr, hook, 2)
+    await loop_turns()
+    assert 2 not in sink.attempted
+
+    give_up_on.add(1)
+    assert await first == {KAFKA: DeliveryOutcome.SKIPPED}
+    await until(lambda: 2 in sink.attempted)
+
+    assert (mgr.sinks_down, intake.open, intake.hold_calls) == (['kafka/out'], 1, 1)
+
+    sink.up = True
+    assert await second == {KAFKA: DeliveryOutcome.DELIVERED}
+    assert (mgr.sinks_down, intake.open) == ([], 0)
+
+
+async def test_when_the_retrying_delivery_gives_up_with_nobody_in_line_the_sink_is_not_marked_down(no_retry_wait):
+    sink = FakeSink('out', 'kafka')
+    sink.fail = True
+    dlq = RecordingDLQ()
+
+    async def hook(error: DeliveryError) -> DeliveryAction:
+        return DeliveryAction.RETRY if error.attempt < 3 else DeliveryAction.DLQ
+
+    mgr, intake = unlimited_manager(sink, dlq=dlq)
+
+    with capture_logs() as logs:
+        outcomes = await mgr.deliver_all(one_kafka_payload(), hook, 0, message_context=message_context())
+
+    assert outcomes == {KAFKA: DeliveryOutcome.DLQ}
+    assert (mgr.sinks_down, intake.open, intake.hold_calls) == ([], 0, 1)
+    started = [entry for entry in logs if entry['event'] == 'sink_outage_started']
+    ended = [entry for entry in logs if entry['event'] == 'sink_outage_ended']
+    assert [(entry['log_level'], entry['sink'], entry['error']) for entry in started] == [
+        ('warning', 'kafka/out', 'kafka is down')
+    ]
+    assert [(entry['log_level'], entry['sink'], entry['reason']) for entry in ended] == [
+        ('info', 'kafka/out', 'no_delivery_waiting')
+    ]
+
+
+async def test_a_recovered_sink_logs_the_end_of_its_outage_once(no_retry_wait):
+    sink = RecoveringSink('out', 'kafka', failures=3)
+    mgr, intake = unlimited_manager(sink)
+
+    with capture_logs() as logs:
+        await mgr.deliver_all(one_kafka_payload(), always_retry, 0, message_context=message_context())
+
+    assert len([entry for entry in logs if entry['event'] == 'sink_outage_started']) == 1
+    [ended] = [entry for entry in logs if entry['event'] == 'sink_outage_ended']
+    assert ended['reason'] == 'delivered'
+    assert ended['seconds'] >= 0
+    assert (intake.open, intake.hold_calls) == (0, 1)
+
+
+async def test_cancelled_deliveries_leave_no_sink_marked_down_and_no_hold_open():
+    """A stop cancels the delivery that retries and the ones in line: the intake must not stay held."""
+    sink = GatedSink('out', 'kafka')
+    dlq = RecordingDLQ()
+    mgr, intake = unlimited_manager(sink, dlq=dlq)
+    hook = AsyncMock(return_value=DeliveryAction.RETRY)
+
+    first = start_delivery(mgr, hook, 1)
+    # The first attempt fails at once; the delivery then waits a second for its next attempt.
+    await until(lambda: mgr.sinks_down == ['kafka/out'])
+    later = [start_delivery(mgr, hook, value) for value in (2, 3)]
+    await loop_turns()
+    assert intake.open == 1
+
+    for delivery in (first, *later):
+        delivery.cancel()
+    results = await asyncio.gather(first, *later, return_exceptions=True)
+
+    assert all(isinstance(result, asyncio.CancelledError) for result in results)
+    assert hook.await_count == 1
+    assert dlq.sent == []
+    assert (mgr.sinks_down, intake.open) == ([], 0)
+
+
+async def test_a_cancelled_delivery_in_line_does_not_end_the_outage(no_retry_wait):
+    sink = GatedSink('out', 'kafka')
+    mgr, intake = unlimited_manager(sink)
+
+    first = start_delivery(mgr, always_retry, 1)
+    await until(lambda: mgr.sinks_down == ['kafka/out'])
+    second = start_delivery(mgr, always_retry, 2)
+    await loop_turns()
+
+    second.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await second
+    await loop_turns()
+
+    assert (mgr.sinks_down, intake.open) == (['kafka/out'], 1)
+
+    sink.up = True
+    assert await first == {KAFKA: DeliveryOutcome.DELIVERED}
+    assert (mgr.sinks_down, intake.open) == ([], 0)
+
+
+async def test_a_sink_with_a_number_of_retries_never_holds_the_intake(no_retry_wait):
+    sink = RecoveringSink('out', 'kafka', failures=2)
+    intake = CountingIntake()
+    mgr = manager_with((sink, policy(max_retries=2)))
+    mgr.attach_intake(intake)
+
+    await mgr.deliver_all(one_kafka_payload(), always_retry, 0, message_context=message_context())
+
+    assert (mgr.sinks_down, intake.hold_calls) == ([], 0)
+
+
+class ScriptedSink(FakeSink):
+    """A sink whose every attempt waits for its outcome: the test feeds ``True`` (delivered) or ``False`` (failed)."""
+
+    def __init__(self, name: str, sink_type: str) -> None:
+        super().__init__(name, sink_type)
+        self.outcomes: dict[int, asyncio.Queue[bool]] = {}
+        self.attempted: list[int] = []
+
+    def feed(self, value: int, delivered: bool) -> None:
+        self.outcomes.setdefault(value, asyncio.Queue()).put_nowait(delivered)
+
+    async def deliver(self, payloads: list[BaseModel]) -> None:
+        value = payloads[0].data.value  # ty: ignore[unresolved-attribute]
+        self.attempted.append(value)
+        if not await self.outcomes.setdefault(value, asyncio.Queue()).get():
+            raise RuntimeError(f'{self.sink_type} is down')
+        self.delivered.append(payloads)
+
+
+async def test_a_delivery_in_line_stays_in_the_lane_when_the_sink_recovered_and_went_down_again(no_retry_wait):
+    """A success from outside the lane, then a new failure of the delivery in the lane, then that delivery leaves.
+
+    The delivery in line must take the lane over. If it left the line
+    instead, it would retry outside the lane, and when it ended nobody would
+    mark the sink up: the worker would hold its intake for ever.
+    """
+    sink = ScriptedSink('out', 'kafka')
+    dlq = RecordingDLQ()
+    mgr, intake = unlimited_manager(sink, dlq=dlq)
+
+    async def hook(error: DeliveryError) -> DeliveryAction:
+        value = error.payloads[0].data.value  # ty: ignore[unresolved-attribute]
+        return DeliveryAction.DLQ if value == 3 else DeliveryAction.RETRY
+
+    in_flight_before_the_outage = start_delivery(mgr, hook, 2)
+    await until(lambda: 2 in sink.attempted)
+    in_the_lane = start_delivery(mgr, hook, 1)
+    sink.feed(1, False)
+    await until(lambda: mgr.sinks_down == ['kafka/out'])
+    in_line = start_delivery(mgr, hook, 3)
+    await loop_turns()
+    assert 3 not in sink.attempted
+
+    sink.feed(2, True)
+    assert await in_flight_before_the_outage == {KAFKA: DeliveryOutcome.DELIVERED}
+    assert (mgr.sinks_down, intake.open) == ([], 0)
+
+    sink.feed(1, False)
+    await until(lambda: mgr.sinks_down == ['kafka/out'])
+    in_the_lane.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await in_the_lane
+
+    # The delivery in line is now the one that retries, inside the lane.
+    await until(lambda: 3 in sink.attempted)
+    assert (mgr.sinks_down, intake.open) == (['kafka/out'], 1)
+
+    sink.feed(3, False)
+    assert await in_line == {KAFKA: DeliveryOutcome.DLQ}
+    assert (mgr.sinks_down, intake.open) == ([], 0)
+
+
+async def test_two_sinks_that_are_down_hold_the_intake_once_each(no_retry_wait):
+    kafka = GatedSink('out', 'kafka')
+    postgres = GatedSink('main', 'postgres')
+    intake = CountingIntake()
+    mgr = manager_with((kafka, policy(max_retries='unlimited')), (postgres, policy(max_retries='unlimited')))
+    mgr.attach_intake(intake)
+    result = CollectResult(
+        kafka=[KafkaPayload(data=Data(value=1))], postgres=[PostgresPayload(table='t', data=Data(value=1))]
+    )
+
+    delivery = asyncio.create_task(mgr.deliver_all(result, always_retry, 0, message_context=message_context()))
+    await until(lambda: mgr.sinks_down == ['kafka/out', 'postgres/main'])
+    assert intake.open == 2
+
+    kafka.up = True
+    await until(lambda: mgr.sinks_down == ['postgres/main'])
+    assert intake.open == 1
+
+    postgres.up = True
+    assert await delivery == {KAFKA: DeliveryOutcome.DELIVERED, POSTGRES: DeliveryOutcome.DELIVERED}
+    assert (mgr.sinks_down, intake.open, intake.hold_calls) == ([], 0, 2)
+
+
+async def test_the_outage_gauge_is_one_while_the_sink_is_marked_down(no_retry_wait):
+    from drakkar.metrics import sink_outage
+
+    sink = GatedSink('gauge_probe', 'kafka')
+    mgr, _ = unlimited_manager(sink)
+    gauge = sink_outage.labels(sink_type='kafka', sink_name='gauge_probe')
+    assert gauge._value.get() == 0
+
+    delivery = start_delivery(mgr, always_retry, 1)
+    await until(lambda: mgr.sinks_down == ['kafka/gauge_probe'])
+    assert gauge._value.get() == 1
+
+    sink.up = True
+    await delivery
+    assert gauge._value.get() == 0
+
+
+async def test_outage_lines_go_out_once_per_sink_per_minute_while_every_outage_holds_the_intake(no_retry_wait):
+    """A sink that fails the first attempt of every delivery: three short outages, one pair of lines."""
+    sink = FakeSink('out', 'kafka')
+    attempts = 0
+    deliver = sink.deliver
+
+    async def fails_every_other_attempt(payloads: list[BaseModel]) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts % 2:
+            raise RuntimeError('kafka is down')
+        await deliver(payloads)
+
+    sink.deliver = fails_every_other_attempt  # ty: ignore[invalid-assignment]
+    mgr, intake = unlimited_manager(sink)
+
+    with capture_logs() as logs:
+        for offset in range(3):
+            await mgr.deliver_all(one_kafka_payload(), always_retry, 0, message_context=message_context(offset))
+
+    assert (intake.hold_calls, intake.open) == (3, 0)
+    assert [entry['suppressed'] for entry in logs if entry['event'] == 'sink_outage_started'] == [0]
+    assert [entry['suppressed'] for entry in logs if entry['event'] == 'sink_outage_ended'] == [0]
+
+
+async def test_a_delivery_does_not_start_after_its_wait_in_line_when_the_message_reached_the_dlq_meanwhile(
+    no_retry_wait,
+):
+    sink = GatedSink('out', 'kafka')
+    mgr, intake = unlimited_manager(sink)
+    recorder = CollectingRecorder()
+    mgr.attach_runtime(recorder=recorder, dlq_sink=None)
+    waiting_context = message_context(2)
+
+    in_the_lane = start_delivery(mgr, always_retry, 1)
+    await until(lambda: mgr.sinks_down == ['kafka/out'])
+    in_line = asyncio.create_task(
+        mgr.deliver_all(one_kafka_payload(2), always_retry, 0, message_context=waiting_context)
+    )
+    await loop_turns()
+    # Another sink of the same message sends it to the DLQ during the outage.
+    waiting_context.states[0].dlq_written = True
+
+    sink.up = True
+    assert await in_the_lane == {KAFKA: DeliveryOutcome.DELIVERED}
+    assert await in_line == {KAFKA: DeliveryOutcome.NOT_STARTED}
+    assert 2 not in sink.attempted
+    assert [json.loads(row['metadata'])['reason'] for row in recorder.of('sink_not_started')] == ['message_dlq']
+    assert (mgr.sinks_down, intake.open) == ([], 0)
+
+
+# --- Unlimited retries: the message ended meanwhile ---
+
+
+@pytest.mark.parametrize(
+    ('declared_policy', 'ended_by', 'expected'),
+    [
+        ('dlq', 'dlq_written', DeliveryOutcome.DLQ),
+        ('skip', 'dlq_written', DeliveryOutcome.SKIPPED),
+        ('dlq', 'dlq_lost', DeliveryOutcome.FAILED),
+    ],
+)
+async def test_unlimited_retry_ends_with_the_declared_policy_when_the_message_ended_meanwhile(
+    no_retry_wait, declared_policy, ended_by, expected
+):
+    sink = FakeSink('out', 'kafka')
+    sink.fail = True
+    dlq = RecordingDLQ()
+    context = message_context()
+    attempts: list[int] = []
+
+    async def hook(error: DeliveryError) -> DeliveryAction:
+        attempts.append(error.attempt)
+        if error.attempt == 3:
+            # Another result of the same message ends it while this group retries.
+            setattr(context.states[0], ended_by, True)
+        return DeliveryAction.RETRY
+
+    mgr, intake = unlimited_manager(sink, on_failure=declared_policy, dlq=dlq)
+
+    with capture_logs() as logs:
+        outcomes = await mgr.deliver_all(one_kafka_payload(), hook, 0, message_context=context)
+
+    assert attempts == [1, 2, 3]
+    assert outcomes == {KAFKA: expected}
+    assert dlq.sent == []
+    already = [entry for entry in logs if entry['event'] == 'message_already_dlq']
+    assert len(already) == (1 if expected is DeliveryOutcome.DLQ else 0)
+    assert (mgr.sinks_down, intake.open) == ([], 0)
+
+
+async def test_unlimited_retry_goes_on_while_one_message_of_the_result_has_not_ended(no_retry_wait):
+    """A result of two messages: the DLQ record of one must not give the healthy one a record too."""
+    sink = RecoveringSink('out', 'kafka', failures=6)
+    dlq = RecordingDLQ()
+    context = message_context(10, 11)
+
+    async def hook(error: DeliveryError) -> DeliveryAction:
+        if error.attempt == 2:
+            context.states[0].dlq_written = True
+        return DeliveryAction.RETRY
+
+    mgr, _ = unlimited_manager(sink, dlq=dlq)
+
+    outcomes = await mgr.deliver_all(one_kafka_payload(), hook, 0, message_context=context)
+
+    assert outcomes == {KAFKA: DeliveryOutcome.DELIVERED}
+    assert sink.attempts == 7
+    assert dlq.sent == []
+    assert not context.states[1].dlq_written
+
+
+async def test_unlimited_retry_ends_when_every_message_of_the_result_has_ended(no_retry_wait):
+    sink = FakeSink('out', 'kafka')
+    sink.fail = True
+    dlq = RecordingDLQ()
+    context = message_context(10, 11)
+    attempts: list[int] = []
+
+    async def hook(error: DeliveryError) -> DeliveryAction:
+        attempts.append(error.attempt)
+        if error.attempt >= 2:
+            context.states[error.attempt - 2].dlq_written = True
+        return DeliveryAction.RETRY
+
+    mgr, _ = unlimited_manager(sink, dlq=dlq)
+
+    outcomes = await mgr.deliver_all(one_kafka_payload(), hook, 0, message_context=context)
+
+    assert attempts == [1, 2, 3]
+    assert outcomes == {KAFKA: DeliveryOutcome.DLQ}
+    assert dlq.sent == []
+
+
+async def test_unlimited_retries_of_a_window_result_end_only_by_the_hook(no_retry_wait):
+    sink = RecoveringSink('out', 'kafka', failures=12)
+    mgr, _ = unlimited_manager(sink)
+
+    outcomes = await mgr.deliver_all(one_kafka_payload(), always_retry, 0, message_context=MessageContext.window())
+
+    assert outcomes == {KAFKA: DeliveryOutcome.DELIVERED}
+    assert sink.attempts == 13
+
+
+# --- Unlimited retries: what is logged, counted and recorded ---
+
+
+async def test_unlimited_retry_log_goes_out_once_per_sink_per_minute_and_every_retry_is_counted(no_retry_wait):
+    from drakkar.metrics import sink_delivery_retries
+
+    sink = RecoveringSink('out', 'kafka', failures=5)
+    mgr, _ = unlimited_manager(sink)
+    recorder = CollectingRecorder()
+    mgr.attach_runtime(recorder=recorder, dlq_sink=None)
+    counter = sink_delivery_retries.labels(sink_type='kafka', sink_name='out')
+    before = counter._value.get()
+
+    with capture_logs() as logs:
+        await mgr.deliver_all(one_kafka_payload(), always_retry, 0, message_context=message_context())
+
+    retries = [entry for entry in logs if entry['event'] == 'sink_delivery_retry']
+    assert len(retries) == 1
+    assert retries[0]['log_level'] == 'warning'
+    assert (retries[0]['attempt'], retries[0]['suppressed']) == (1, 0)
+    assert 'retries_left' not in retries[0]
+    assert counter._value.get() == before + 5
+    rows = [json.loads(row['metadata']) for row in recorder.of('sink_error')]
+    assert [(row['attempt'], row['action']) for row in rows] == [(attempt, 'retry') for attempt in range(1, 6)]
+
+
+async def test_a_retry_with_a_budget_logs_every_retry_with_the_retries_left(no_retry_wait):
+    sink = RecoveringSink('out', 'kafka', failures=2)
+    mgr = manager_with((sink, policy(max_retries=2)))
+
+    with capture_logs() as logs:
+        await mgr.deliver_all(one_kafka_payload(), always_retry, 0, message_context=message_context())
+
+    retries = [entry for entry in logs if entry['event'] == 'sink_delivery_retry']
+    assert [(entry['attempt'], entry['retries_left']) for entry in retries] == [(1, 2), (2, 1)]
+    assert all('suppressed' not in entry for entry in retries)
+
+
 @pytest.mark.parametrize('declared_policy', [DeliveryAction.DLQ, DeliveryAction.SKIP])
 async def test_default_hook_returns_the_declared_policy(declared_policy):
     error = DeliveryError(sink_name='out', sink_type='kafka', error='boom', declared_policy=declared_policy)
@@ -1084,9 +1834,17 @@ def test_metrics_names_and_help_texts():
         sink_deliveries_not_started,
         sink_deliveries_skipped,
         sink_dlq_messages,
+        sink_outage,
     )
 
     expected = [
+        (
+            sink_outage,
+            'drakkar_sink_outage',
+            ('sink_type', 'sink_name'),
+            '1 while a sink with unlimited retries is marked down: one delivery retries, '
+            'the other deliveries of the sink wait and the worker takes no new work',
+        ),
         (sink_dlq_messages, 'drakkar_sink_dlq_messages', (), 'DLQ records written, one per source message, all stages'),
         (
             sink_deliveries_skipped,

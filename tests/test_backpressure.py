@@ -165,6 +165,49 @@ def test_text_bytes_and_output_bytes_measure_the_strings():
     assert output_bytes(object()) == 0
 
 
+async def test_budget_hold_closes_the_budget_whatever_room_it_has_and_the_last_unhold_wakes_a_waiter():
+    budget = PendingBudget(max_tasks=10, max_bytes=1000)
+    budget.hold()
+    budget.hold()
+    waiter = budget.add_waiter()
+
+    assert budget.is_held
+    assert budget.full_limit() == 'tasks'
+    budget.wake_next()
+    assert not waiter.done()
+
+    budget.unhold()
+    assert budget.is_held
+    assert not waiter.done()
+
+    budget.unhold()
+    assert not budget.is_held
+    assert budget.full_limit() is None
+    assert waiter.result() is True
+
+
+def test_budget_unhold_without_a_hold_is_refused():
+    budget = PendingBudget(max_tasks=10, max_bytes=1000)
+
+    with pytest.raises(RuntimeError, match='without an open hold'):
+        budget.unhold()
+
+
+async def test_collect_window_waits_while_the_budget_is_held_and_goes_on_after_the_unhold():
+    budget = PendingBudget(max_tasks=10, max_bytes=1 << 30)
+    budget.hold()
+    proc = idle_processor(budget)
+    proc.enqueue(make_msg(0))
+
+    collecting = asyncio.create_task(collect_next_window(proc))
+    await asyncio.sleep(0.05)
+    assert not collecting.done()
+
+    budget.unhold()
+
+    assert [m.offset for m in await collecting] == [0]
+
+
 # ------------------------------------------------------- window admission
 
 
