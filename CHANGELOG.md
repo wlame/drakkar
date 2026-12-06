@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.7.3] - 2026-12-06
+
 ### Added
 
 - Sinks: `max_retries` accepts the text `unlimited`, on a sink and in `sinks.defaults`. Such a sink has no retry budget: `on_delivery_error` is called after every failed attempt, and every `RETRY` runs another attempt, at least 1 second after the failure (the time the hook takes counts). The first `RETRY` marks the sink down. While it is down, one delivery retries, the other deliveries of the sink wait in line with no attempt, and the worker takes no new work; the first delivery that succeeds ends this. The circuit breaker of such a sink is not used. The loop also ends when the hook returns `DLQ` or `SKIP`, when a stop, a revoke or a request timeout cancels the delivery, and when every source message of the result has reached the DLQ meanwhile. For such a sink `DeliveryError.retries_left` is always `sys.maxsize`, and the log line `sink_delivery_retry` goes out at most once per sink per minute. A delivery that waited in line does not start when its message reached the DLQ meanwhile. New gauge `drakkar_sink_outage{sink_type, sink_name}`: 1 while such a sink is marked down. New log events: `sink_outage_started` and `sink_outage_ended`, each at most once per sink per minute.
